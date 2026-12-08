@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text;
 using Telegram.Bot;
+using Telegram.Bot.Exceptions;
 using Telegram.Bot.Types;
 using Telegram.Bot.Types.Enums;
 using Telegram.Bot.Types.ReplyMarkups;
@@ -480,7 +481,22 @@ public sealed class UpdateRouter
                     if (frames.Count == 0)
                     {
                         await _bot.SendMessage(chatId,
-                            "🎬 Не удалось разобрать видео (слишком большое или битое).", cancellationToken: ct);
+                            "🎬 Не удалось разобрать это видео — ffmpeg не увидел в нём кадров.\n" +
+                            "Попробуй отправить его как файл или снять короткий кружок.",
+                            cancellationToken: ct);
+                        return;
+                    }
+                    foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                }
+                else if (msg.Document is { } document && document.MimeType?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true)
+                {
+                    // видео, отправленное «файлом»
+                    var frames = await _media.VideoToFramesAsync(document.FileId, document.FileSize ?? 0, 4, ct);
+                    if (frames.Count == 0)
+                    {
+                        await _bot.SendMessage(chatId,
+                            "🎬 Не удалось разобрать это видео — ffmpeg не увидел в нём кадров.",
+                            cancellationToken: ct);
                         return;
                     }
                     foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
@@ -500,6 +516,15 @@ public sealed class UpdateRouter
                 {
                     userMsg.Parts.Add(new MessagePart { AudioUrl = await _media.VoiceToDataUrlAsync(voice.FileId, voice.FileSize ?? 0, ct) });
                 }
+            }
+            catch (ApiRequestException ex) when (ex.Message.Contains("too big", StringComparison.OrdinalIgnoreCase)
+                                               || ex.Message.Contains("too large", StringComparison.OrdinalIgnoreCase))
+            {
+                await _bot.SendMessage(chatId,
+                    "📦 Файл больше 20 МБ — Telegram не отдаёт ботам такие файлы.\n" +
+                    "Пришли видео покороче, сожми его или отправь кружок.",
+                    cancellationToken: ct);
+                return;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {

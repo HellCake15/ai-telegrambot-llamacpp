@@ -266,6 +266,7 @@ ai-telegram-bot/
 | `./ai-telegram-bot --setup` | мастер настройки |
 | `./ai-telegram-bot --test-models` | список моделей на llama-сервере |
 | `./ai-telegram-bot --test-photo <file_id>` | прогнать фото через модель (проверка зрения) |
+| `./ai-telegram-bot --test-video <путь>` | извлечь кадры из локального видеофайла |
 
 Частые проблемы:
 

@@ -17,7 +17,7 @@ namespace AITelegramBot;
 public sealed class MediaService
 {
     private const int MaxImageSide = 1024;   // уменьшаем большие картинки
-    private const long MaxVideoBytes = 32L * 1024 * 1024;
+    private const long MaxVideoBytes = 100L * 1024 * 1024;   // защита от гигантских файлов
     private const long MaxAudioBytes = 16L * 1024 * 1024;
 
     private static readonly bool HasFfmpeg = CheckFfmpeg();
@@ -104,46 +104,148 @@ public sealed class MediaService
 
     /// <summary>
     /// GIF-анимация / видео / видео-стикер -> до <paramref name="maxFrames"/> кадров JPEG.
-    /// Кадры распределяются равномерно по длительности клипа (через ffmpeg/ffprobe).
+    /// Пробует несколько стратегий ffmpeg, чтобы «битое» или необычное видео
+    /// всё равно дало кадры: fps-фильтр → кадры по таймкодам → перекодирование.
     /// </summary>
     public async Task<List<string>> VideoToFramesAsync(string fileId, long fileSize, int maxFrames, CancellationToken ct)
     {
-        var result = new List<string>();
-        if (!HasFfmpeg) return result;
-        if (fileSize > MaxVideoBytes) return result;
+        if (fileSize > MaxVideoBytes)
+        {
+            Console.WriteLine($"🎬 видео {fileSize / 1024 / 1024} МБ — больше локального лимита");
+            return [];
+        }
 
         var path = await DownloadAsync(fileId, ".mp4", ct);
+        try
+        {
+            return await FramesFromFileAsync(path, maxFrames, ct);
+        }
+        finally
+        {
+            TryDelete(path);
+        }
+    }
+
+    /// <summary>
+    /// Извлечь кадры из локального видеофайла (используется и ботом, и диагностикой).
+    /// Никогда не бросает исключений: если ничего не вышло — вернёт пустой список.
+    /// </summary>
+    public static async Task<List<string>> FramesFromFileAsync(string path, int maxFrames, CancellationToken ct)
+    {
+        var result = new List<string>();
+        if (!HasFfmpeg)
+        {
+            Console.WriteLine("🎬 ffmpeg не найден — видео обработать нельзя");
+            return result;
+        }
+
         var frameDir = Path.Combine(Path.GetTempPath(), $"aitg_frames_{Guid.NewGuid():N}");
         try
         {
             Directory.CreateDirectory(frameDir);
             var duration = await ProbeDurationAsync(path, ct);
-            var fps = duration > 0.2 ? Math.Min(2.0, maxFrames / duration) : 2.0;
-            if (fps <= 0) fps = 1;
+            Console.WriteLine($"🎬 ffmpeg: {new FileInfo(path).Length / 1024} КБ, длительность {duration:0.##} с");
 
-            var pattern = Path.Combine(frameDir, "f_%03d.jpg");
-            var args = $"-y -hide_banner -loglevel error -i \"{path}\" " +
-                       $"-vf fps={fps.ToString("0.###", CultureInfo.InvariantCulture)} " +
-                       $"-frames:v {maxFrames} -q:v 3 \"{pattern}\"";
-            if (!await RunAsync("ffmpeg", args, ct)) return result;
+            // 1) обычный fps-фильтр
+            result = CollectFrames(await ExtractByFpsAsync(path, duration, maxFrames, frameDir, ct));
+            if (result.Count > 0) return result;
 
-            foreach (var frame in Directory.GetFiles(frameDir, "*.jpg").OrderBy(f => f))
+            // 2) кадры по таймкодам (работает даже при кривой длительности)
+            Console.WriteLine("🎬 fps-фильтр не дал кадров, пробую по таймкодам");
+            result = CollectFrames(await ExtractAtTimesAsync(path, duration, maxFrames, frameDir, ct));
+            if (result.Count > 0) return result;
+
+            // 3) перекодируем в простой h264 и снова снимаем кадры
+            Console.WriteLine("🎬 таймкоды не помогли, пробую перекодирование");
+            var small = Path.Combine(frameDir, "small.mp4");
+            var transcodeArgs = $"-y -hide_banner -loglevel error -i \"{path}\" " +
+                                $"-t 12 -vf scale=640:-2 -r 2 -c:v libx264 -preset ultrafast -pix_fmt yuv420p -an \"{small}\"";
+            if (await RunAsync("ffmpeg", transcodeArgs, ct))
             {
-                try
-                {
-                    var jpg = ToScaledJpeg(frame);
-                    result.Add("data:image/jpeg;base64," + Convert.ToBase64String(jpg));
-                }
-                catch (UnknownImageFormatException) { /* пропускаем битый кадр */ }
+                result = CollectFrames(await ExtractAtTimesAsync(small, 12, maxFrames, frameDir, ct));
+                if (result.Count > 0) return result;
             }
+
+            Console.WriteLine("❌ ffmpeg не смог получить ни одного кадра");
+            return result;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"❌ ошибка обработки видео: {ex.Message}");
             return result;
         }
         finally
         {
-            TryDelete(path);
             try { Directory.Delete(frameDir, recursive: true); } catch { /* не критично */ }
         }
     }
+
+    /// <summary>Кадры через fps-фильтр: равномерно по длительности.</summary>
+    private static async Task<List<string>> ExtractByFpsAsync(
+        string path, double duration, int maxFrames, string dir, CancellationToken ct)
+    {
+        var fps = duration > 0.2 ? Math.Min(2.0, maxFrames / duration) : 2.0;
+        if (fps <= 0 || double.IsNaN(fps) || double.IsInfinity(fps)) fps = 1;
+
+        var sub = Path.Combine(dir, "fps");
+        Directory.CreateDirectory(sub);
+        var pattern = Path.Combine(sub, "f_%03d.jpg");
+        var args = $"-y -hide_banner -loglevel error -i \"{path}\" " +
+                   $"-vf fps={fps.ToString("0.###", CultureInfo.InvariantCulture)} " +
+                   $"-frames:v {maxFrames} -pix_fmt yuvj420p -q:v 3 \"{pattern}\"";
+        await RunAsync("ffmpeg", args, ct);
+        return Directory.Exists(sub) ? [.. Directory.GetFiles(sub, "*.jpg").OrderBy(f => f)] : [];
+    }
+
+    /// <summary>Кадры по таймкодам: по одному запросу ffmpeg на кадр (самый надёжный путь).</summary>
+    private static async Task<List<string>> ExtractAtTimesAsync(
+        string path, double duration, int maxFrames, string dir, CancellationToken ct)
+    {
+        var sub = Path.Combine(dir, "times");
+        Directory.CreateDirectory(sub);
+        maxFrames = Math.Clamp(maxFrames, 1, 8);
+
+        var times = duration > 0.3
+            ? Enumerable.Range(0, maxFrames).Select(i => duration * (i + 0.5) / maxFrames).ToArray()
+            : Enumerable.Range(0, maxFrames).Select(i => i * 1.0).ToArray();
+
+        var files = new List<string>();
+        for (var i = 0; i < times.Length; i++)
+        {
+            var output = Path.Combine(sub, $"t_{i:00}.jpg");
+            var args = $"-y -hide_banner -loglevel error -ss {times[i].ToString("0.###", CultureInfo.InvariantCulture)} " +
+                       $"-i \"{path}\" -frames:v 1 -pix_fmt yuvj420p -q:v 3 \"{output}\"";
+
+            // при неудаче отдаём 1 секунду — так последний кадр всё равно получится
+            if (!await RunAsync("ffmpeg", args, ct) && times[i] > 0)
+            {
+                args = $"-y -hide_banner -loglevel error -sseof -0.3 -i \"{path}\" " +
+                       $"-frames:v 1 -pix_fmt yuvj420p -q:v 3 \"{output}\"";
+                await RunAsync("ffmpeg", args, ct);
+            }
+
+            if (IOFile.Exists(output) && new FileInfo(output).Length > 0)
+                files.Add(output);
+        }
+        return files;
+    }
+
+    /// <summary>ffmpeg-кадры -> сжатые JPEG data-URL.</summary>
+    private static List<string> CollectFrames(List<string> files)
+    {
+        var result = new List<string>();
+        foreach (var file in files)
+        {
+            try
+            {
+                var jpg = ToScaledJpeg(file);
+                result.Add("data:image/jpeg;base64," + Convert.ToBase64String(jpg));
+            }
+            catch (UnknownImageFormatException) { /* пропускаем битый кадр */ }
+        }
+        return result;
+    }
+
 
     /// <summary>Видео/видеозаметка -> data-URL (устаревший путь; сейчас используется покадрово).</summary>
     public async Task<string?> VideoToDataUrlAsync(string fileId, long fileSize, CancellationToken ct)

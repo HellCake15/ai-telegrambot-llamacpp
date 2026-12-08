@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.0.0";
+    public const string Version = "1.0.1";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);
@@ -71,6 +71,16 @@ public static class Program
             ], default);
             Console.WriteLine($"🧠 ОТВЕТ МОДЕЛИ: {answer}");
             return 0;
+        }
+
+        // ── диагностика: извлечь кадры из локального видеофайла ──
+        if (args.Length >= 2 && args[0] == "--test-video")
+        {
+            var frames = await MediaService.FramesFromFileAsync(args[1], 4, default);
+            Console.WriteLine($"🎬 кадров получено: {frames.Count}");
+            foreach (var frame in frames)
+                Console.WriteLine($"   {frame.Length / 1024} КБ data-url");
+            return frames.Count > 0 ? 0 : 1;
         }
 
         // ── диагностика: список моделей с сервера ──
@@ -245,6 +255,7 @@ public static class Program
               ai-telegram-bot --setup         мастер настройки (создаст appsettings.local.json)
               ai-telegram-bot --test-models   показать модели на llama-сервере
               ai-telegram-bot --test-photo <file_id>   прогнать фото через модель
+              ai-telegram-bot --test-video <путь>      извлечь кадры из видеофайла
               ai-telegram-bot --version       версия
               ai-telegram-bot --help          эта справка
 
