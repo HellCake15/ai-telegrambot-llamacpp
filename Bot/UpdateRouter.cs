@@ -53,22 +53,25 @@ public sealed class UpdateRouter
     /// Видео больше 20 МБ скачать нельзя — отправляем модели хотя бы превью-кадр.
     /// Возвращает false, если превью нет и обрабатывать нечего.
     /// </summary>
-    private async Task<bool> AddVideoPreviewAsync(long chatId, PhotoSize? thumb, StoredMessage userMsg, CancellationToken ct)
+    private async Task<bool> AddVideoPreviewAsync(
+        long chatId, PhotoSize? thumb, StoredMessage userMsg, bool tooBig, CancellationToken ct)
     {
         if (thumb is null)
         {
-            await _bot.SendMessage(chatId,
-                "📦 Видео больше 20 МБ — Telegram не отдаёт ботам такие файлы, а превью у него нет.\n" +
-                "Пришли видео покороче, сожми его или отправь кружок.",
+            await _bot.SendMessage(chatId, tooBig
+                ? "📦 Видео больше 20 МБ — Telegram не отдаёт ботам такие файлы, а превью у него нет.\n" +
+                  "Пришли видео покороче, сожми его или отправь кружок."
+                : "🎬 Не удалось разобрать это видео, и превью у него нет.\n" +
+                  "Попробуй отправить его файлом или снять короткий кружок.",
                 cancellationToken: ct);
             return false;
         }
 
         userMsg.Parts.Add(new MessagePart { ImageUrl = await _media.PhotoToDataUrlAsync([thumb], ct) });
-        await _bot.SendMessage(chatId,
-            "📦 Видео больше 20 МБ — Telegram не даёт ботам его скачать.\n" +
-            "Отправил модели превью-кадр, чтобы она видела, что в нём.\n" +
-            "Для полного разбора пришли это же видео сжатым (до 20 МБ) или кружок.",
+        await _bot.SendMessage(chatId, tooBig
+            ? "📦 Видео больше 20 МБ — Telegram не даёт ботам его скачать.\n" +
+              "Отправил модели превью-кадр. Для полного разбора пришли видео сжатым (до 20 МБ) или кружок."
+            : "🎬 Кадры из видео вытащить не удалось — отправил модели превью-кадр.",
             cancellationToken: ct);
         return true;
     }
@@ -506,14 +509,14 @@ public sealed class UpdateRouter
                 {
                     if (video.FileSize > TelegramGetFileLimit)
                     {
-                        if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, ct)) return;
+                        if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, video.FileSize > TelegramGetFileLimit, ct)) return;
                     }
                     else
                     {
                         var frames = await _media.VideoToFramesAsync(video.FileId, video.FileSize ?? 0, 4, ct);
                         if (frames.Count == 0)
                         {
-                            if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, ct)) return;
+                            if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, video.FileSize > TelegramGetFileLimit, ct)) return;
                         }
                         else
                         {
@@ -526,14 +529,14 @@ public sealed class UpdateRouter
                     // видео, отправленное «файлом»
                     if (document.FileSize > TelegramGetFileLimit)
                     {
-                        if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, ct)) return;
+                        if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, document.FileSize > TelegramGetFileLimit, ct)) return;
                     }
                     else
                     {
                         var frames = await _media.VideoToFramesAsync(document.FileId, document.FileSize ?? 0, 4, ct);
                         if (frames.Count == 0)
                         {
-                            if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, ct)) return;
+                            if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, document.FileSize > TelegramGetFileLimit, ct)) return;
                         }
                         else
                         {
@@ -543,14 +546,22 @@ public sealed class UpdateRouter
                 }
                 else if (msg.VideoNote is { } note)
                 {
-                    var frames = await _media.VideoToFramesAsync(note.FileId, note.FileSize ?? 0, 4, ct);
-                    if (frames.Count == 0)
+                    if (note.FileSize > TelegramGetFileLimit)
                     {
-                        await _bot.SendMessage(chatId,
-                            "🎬 Не удалось разобрать видео.", cancellationToken: ct);
-                        return;
+                        if (!await AddVideoPreviewAsync(chatId, note.Thumbnail, userMsg, true, ct)) return;
                     }
-                    foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                    else
+                    {
+                        var frames = await _media.VideoToFramesAsync(note.FileId, note.FileSize ?? 0, 4, ct);
+                        if (frames.Count == 0)
+                        {
+                            if (!await AddVideoPreviewAsync(chatId, note.Thumbnail, userMsg, false, ct)) return;
+                        }
+                        else
+                        {
+                            foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                        }
+                    }
                 }
                 else if (msg.Voice is { } voice)
                 {

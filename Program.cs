@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.0.2";
+    public const string Version = "1.0.3";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);

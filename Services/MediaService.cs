@@ -20,8 +20,6 @@ public sealed class MediaService
     private const long MaxVideoBytes = 100L * 1024 * 1024;   // защита от гигантских файлов
     private const long MaxAudioBytes = 16L * 1024 * 1024;
 
-    private static readonly bool HasFfmpeg = CheckFfmpeg();
-
     private readonly ITelegramBotClient _bot;
 
     public MediaService(ITelegramBotClient bot) => _bot = bot;
@@ -133,11 +131,6 @@ public sealed class MediaService
     public static async Task<List<string>> FramesFromFileAsync(string path, int maxFrames, CancellationToken ct)
     {
         var result = new List<string>();
-        if (!HasFfmpeg)
-        {
-            Console.WriteLine("🎬 ffmpeg не найден — видео обработать нельзя");
-            return result;
-        }
 
         var frameDir = Path.Combine(Path.GetTempPath(), $"aitg_frames_{Guid.NewGuid():N}");
         try
@@ -338,26 +331,6 @@ public sealed class MediaService
         catch (Exception ex)
         {
             Console.WriteLine($"ffmpeg не запустился: {ex.Message}");
-            return false;
-        }
-    }
-
-    private static bool CheckFfmpeg()
-    {
-        try
-        {
-            var psi = new ProcessStartInfo("ffmpeg", "-version")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-            };
-            using var p = Process.Start(psi);
-            p?.WaitForExit(3000);
-            return p is not null && p.ExitCode == 0;
-        }
-        catch
-        {
             return false;
         }
     }
