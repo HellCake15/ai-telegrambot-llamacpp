@@ -1,0 +1,20 @@
+[Unit]
+Description=AI Telegram Bot (llama.cpp)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Поменяй на свой путь и пользователя
+WorkingDirectory=/home/USER/ai-telegram-bot
+ExecStart=/home/USER/ai-telegram-bot/ai-telegram-bot
+Restart=always
+RestartSec=5
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+# Токен можно задать и здесь вместо appsettings.local.json:
+#Environment=TELEGRAM_BOT_TOKEN=123456789:AA...
+#Environment=TELEGRAM_WHITELIST=123456789
+
+[Install]
+WantedBy=default.target

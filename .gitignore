@@ -1,0 +1,24 @@
+# ── сборка ──
+bin/
+obj/
+publish/
+*.user
+*.suo
+.vs/
+.idea/
+.vscode/
+
+# ── секреты и данные (НЕ КОММИТИТЬ) ──
+appsettings.local.json
+appsettings.server.json
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+encryption.key
+data/
+
+# ── прочее ──
+*.log
+*.pdb
+.DS_Store
