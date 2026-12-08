@@ -46,6 +46,33 @@ public sealed class UpdateRouter
     /// <summary>Уточнить у сервера, поддерживает ли загруженная модель картинки.</summary>
     public void SetModelVision(bool vision) => _modelVision = vision;
 
+    // Telegram Bot API не даёт ботам скачивать файлы больше 20 МБ.
+    private const long TelegramGetFileLimit = 19_500_000;
+
+    /// <summary>
+    /// Видео больше 20 МБ скачать нельзя — отправляем модели хотя бы превью-кадр.
+    /// Возвращает false, если превью нет и обрабатывать нечего.
+    /// </summary>
+    private async Task<bool> AddVideoPreviewAsync(long chatId, PhotoSize? thumb, StoredMessage userMsg, CancellationToken ct)
+    {
+        if (thumb is null)
+        {
+            await _bot.SendMessage(chatId,
+                "📦 Видео больше 20 МБ — Telegram не отдаёт ботам такие файлы, а превью у него нет.\n" +
+                "Пришли видео покороче, сожми его или отправь кружок.",
+                cancellationToken: ct);
+            return false;
+        }
+
+        userMsg.Parts.Add(new MessagePart { ImageUrl = await _media.PhotoToDataUrlAsync([thumb], ct) });
+        await _bot.SendMessage(chatId,
+            "📦 Видео больше 20 МБ — Telegram не даёт ботам его скачать.\n" +
+            "Отправил модели превью-кадр, чтобы она видела, что в нём.\n" +
+            "Для полного разбора пришли это же видео сжатым (до 20 МБ) или кружок.",
+            cancellationToken: ct);
+        return true;
+    }
+
     public async Task HandleUpdateAsync(Update update, CancellationToken ct)
     {
         if (update.Type == UpdateType.CallbackQuery && update.CallbackQuery is { } cq)
@@ -477,29 +504,42 @@ public sealed class UpdateRouter
                 }
                 else if (msg.Video is { } video)
                 {
-                    var frames = await _media.VideoToFramesAsync(video.FileId, video.FileSize ?? 0, 4, ct);
-                    if (frames.Count == 0)
+                    if (video.FileSize > TelegramGetFileLimit)
                     {
-                        await _bot.SendMessage(chatId,
-                            "🎬 Не удалось разобрать это видео — ffmpeg не увидел в нём кадров.\n" +
-                            "Попробуй отправить его как файл или снять короткий кружок.",
-                            cancellationToken: ct);
-                        return;
+                        if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, ct)) return;
                     }
-                    foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                    else
+                    {
+                        var frames = await _media.VideoToFramesAsync(video.FileId, video.FileSize ?? 0, 4, ct);
+                        if (frames.Count == 0)
+                        {
+                            if (!await AddVideoPreviewAsync(chatId, video.Thumbnail, userMsg, ct)) return;
+                        }
+                        else
+                        {
+                            foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                        }
+                    }
                 }
                 else if (msg.Document is { } document && document.MimeType?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true)
                 {
                     // видео, отправленное «файлом»
-                    var frames = await _media.VideoToFramesAsync(document.FileId, document.FileSize ?? 0, 4, ct);
-                    if (frames.Count == 0)
+                    if (document.FileSize > TelegramGetFileLimit)
                     {
-                        await _bot.SendMessage(chatId,
-                            "🎬 Не удалось разобрать это видео — ffmpeg не увидел в нём кадров.",
-                            cancellationToken: ct);
-                        return;
+                        if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, ct)) return;
                     }
-                    foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                    else
+                    {
+                        var frames = await _media.VideoToFramesAsync(document.FileId, document.FileSize ?? 0, 4, ct);
+                        if (frames.Count == 0)
+                        {
+                            if (!await AddVideoPreviewAsync(chatId, document.Thumbnail, userMsg, ct)) return;
+                        }
+                        else
+                        {
+                            foreach (var url in frames) userMsg.Parts.Add(new MessagePart { ImageUrl = url });
+                        }
+                    }
                 }
                 else if (msg.VideoNote is { } note)
                 {
