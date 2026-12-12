@@ -12,29 +12,13 @@ public static class BotMenu
                 InlineKeyboardButton.WithCallbackData("💬 Мои чаты", "menu:chats"),
             ],
             [
-                InlineKeyboardButton.WithCallbackData("🧠 Модели", "menu:models"),
                 InlineKeyboardButton.WithCallbackData("ℹ️ О модели", "menu:model"),
+                InlineKeyboardButton.WithCallbackData("❓ Помощь", "menu:help"),
             ],
             [
-                InlineKeyboardButton.WithCallbackData("❓ Помощь", "menu:help"),
                 InlineKeyboardButton.WithCallbackData("🔄 Обновить", "menu:refresh"),
             ],
         ]);
-
-    /// <summary>Список моделей на сервере: нажатие переключает модель.</summary>
-    public static InlineKeyboardMarkup ModelsList(IEnumerable<RemoteModel> models)
-    {
-        var rows = new List<InlineKeyboardButton[]>();
-        foreach (var m in models)
-        {
-            var mark = m.Current ? "✅ " : "";
-            var eye = m.Vision ? " 👁" : "";
-            var name = m.Name.Length > 30 ? m.Name[..30] + "…" : m.Name;
-            rows.Add([InlineKeyboardButton.WithCallbackData($"{mark}{name}{eye}", $"model:use:{m.Id}")]);
-        }
-        rows.Add([InlineKeyboardButton.WithCallbackData("🔄 Обновить список", "menu:models")]);
-        return new InlineKeyboardMarkup(rows);
-    }
 
     /// <summary>Список чатов-сессий: каждая кнопка переключает чат, активный помечен.</summary>
     public static InlineKeyboardMarkup ChatsList(IEnumerable<ChatSessionInfo> sessions, long activeId)
@@ -79,7 +63,6 @@ public static class BotMenu
         /start — главное меню
         /new — новый чат (чистая история)
         /chats — список чатов (переключить / переименовать / удалить)
-        /models — выбрать модель на сервере (переключение на лету)
         /model — информация о текущей модели
         /help — эта справка
 

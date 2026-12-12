@@ -7,7 +7,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>AITelegramBot</RootNamespace>
     <AssemblyName>ai-telegram-bot</AssemblyName>
-    <Version>1.0.3</Version>
+    <Version>1.1.0</Version>
     <Product>AI Telegram Bot for llama.cpp</Product>
     <InvariantGlobalization>true</InvariantGlobalization>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>

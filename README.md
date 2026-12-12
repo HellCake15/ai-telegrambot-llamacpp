@@ -5,7 +5,7 @@ Telegram-бот для общения с **локальной** нейросет
 OpenAI-совместимому API.
 
 <p align="center">
-  <b>Whitelist по Telegram ID · зашифрованная история · несколько чатов · фото и видео · переключение моделей прямо из Telegram</b>
+  <b>Whitelist по Telegram ID · зашифрованная история · несколько чатов · фото и видео · любой OpenAI-совместимый сервер по IP и порту</b>
 </p>
 
 ---
@@ -17,8 +17,8 @@ OpenAI-совместимому API.
 - 🗄 **Шифрование истории** — сообщения хранятся в SQLite в зашифрованном виде (AES-256-GCM).
 - 🖼 **Медиа** — фото и стикеры отправляются модели как картинка; GIF и видео разбираются
   на кадры через `ffmpeg`; поддержка зрения определяется у модели автоматически.
-- 🧠 **Выбор модели из Telegram** — кнопка «Модели» перезапускает llama.cpp с выбранной
-  моделью (локально или по SSH) и ждёт её загрузки.
+- 🌐 **Любой OpenAI-совместимый сервер** — бот подключается по IP и порту: llama.cpp,
+  vLLM, LM Studio, text-generation-webui и т.п., локально или по сети.
 - ⚙️ **Гибкая настройка** — JSON-конфиг, отдельный файл с секретами, переменные окружения,
   интерактивный мастер `--setup`.
 - 🪶 **Self-contained** — для запуска не нужен .NET: в релизах готовые сборки под Linux и Windows.
@@ -33,8 +33,11 @@ OpenAI-совместимому API.
 Минимальный пример:
 
 ```bash
-llama-server -m /path/to/model.gguf --host 127.0.0.1 --port 9931 -c 8192
+llama-server -m /path/to/model.gguf --host 0.0.0.0 --port 9931 -c 8192
 ```
+
+- `--host 127.0.0.1` — если бот запущен на той же машине;
+- `--host 0.0.0.0` — если бот на другой машине и подключается по IP.
 
 Проверка, что сервер отвечает:
 
@@ -62,8 +65,8 @@ curl http://127.0.0.1:9931/v1/models
 ai-telegram-bot.exe --setup      # Windows (cmd/PowerShell)
 ```
 
-Мастер спросит токен, Telegram ID, адрес llama.cpp и (по желанию) параметры управления
-моделями. Ответы сохранятся в `appsettings.local.json` рядом с ботом.
+Мастер спросит токен, Telegram ID и адрес llama.cpp. Ответы сохранятся в
+`appsettings.local.json` рядом с ботом.
 
 **Способ Б — вручную:** создай рядом с ботом файл `appsettings.local.json`:
 
@@ -127,63 +130,42 @@ ai-telegram-bot.exe        # Windows
 | `Storage` | `DbPath` | `data/chats.db` | Файл базы (относительно папки бота) |
 | `Storage` | `KeyPath` | `data/encryption.key` | Ключ шифрования |
 | `Storage` | `MaxContextMessages` | `20` | Сколько сообщений держать в контексте |
-| `Server` | `Enabled` | `false` | Включить управление моделями из Telegram |
-| `Server` | `Mode` | `local` | `local` — скрипт на этой же машине, `ssh` — на удалённой |
-| `Server` | `Host` / `User` / `Port` | — | Параметры SSH (для `Mode=ssh`) |
-| `Server` | `KeyPath` | `""` | Приватный SSH-ключ (без пароля) |
-| `Server` | `ScriptPath` | `~/start_qwen4.sh` | Скрипт управления моделями |
-| `Server` | `RestartTimeoutSeconds` | `300` | Сколько ждать загрузки модели |
 
 Относительные пути (`data/...`) считаются от каталога бота, а не от текущей папки —
 бот можно запускать откуда угодно.
 
 ---
 
-## Управление моделями из Telegram
+## Подключение к llama.cpp
 
-Кнопка **«🧠 Модели»** (и команда `/models`) показывает модели, найденные на llama-сервере,
-и переключает их одним нажатием. Текущая помечена ✅, наличие зрения — 👁.
-
-Бот работает через скрипт `scripts/start_qwen4.sh`. Установка:
-
-```bash
-cp scripts/start_qwen4.sh ~/start_qwen4.sh
-chmod +x ~/start_qwen4.sh
-```
-
-Скрипт сам находит `*.gguf` в каталогах кэша (по умолчанию `~/.cache/llama.cpp` и `~/models`,
-меняется через `CACHE_ROOTS`), подключает `mmproj-*.gguf` как зрение и умеет:
-
-```bash
-~/start_qwen4.sh list          # список моделей
-~/start_qwen4.sh json          # список для бота
-~/start_qwen4.sh status        # запущен ли сервер
-~/start_qwen4.sh use 2         # выбрать модель №2 (или часть имени)
-~/start_qwen4.sh start-bg      # перезапустить сервер в фоне
-~/start_qwen4.sh stop          # остановить
-```
-
-Полезные переменные: `LLAMA_BIN` (путь к бинарнику), `CTX`, `PORT`, `HOST`, `EXTRA_ARGS`.
-
-Затем в `appsettings.local.json`:
+Бот — это только Telegram-интерфейс: он отправляет запросы на OpenAI-совместимый сервер
+по адресу `Llama.BaseUrl` (IP и порт). Сам сервер может быть где угодно — на той же машине,
+в локальной сети или за VPN.
 
 ```json
 {
-  "Server": {
-    "Enabled": true,
-    "Mode": "local",
-    "ScriptPath": "/home/user/start_qwen4.sh"
+  "Llama": {
+    "BaseUrl": "http://192.168.1.50:9931",
+    "ApiKey": ""
   }
 }
 ```
 
-Для `Mode: "ssh"` дополнительно укажи `Host`, `User`, `Port` и `KeyPath` — вход должен
-быть по ключу без пароля (бот не умеет вводить пароль).
+| Сценарий | `BaseUrl` | Что нужно |
+|---|---|---|
+| Бот и llama.cpp на одной машине | `http://127.0.0.1:9931` | llama слушает `127.0.0.1` |
+| Бот отдельно, LLM на другом ПК | `http://192.168.1.50:9931` | llama слушает `0.0.0.0`, порт открыт в firewall |
+| LLM за VPN | `http://10.8.0.5:9931` | поднятый VPN-туннель |
 
-При переключении сервер llama.cpp перезапускается, поэтому текущий запрос к модели
-оборвётся — это нормально. Бот при этом остаётся онлайн.
+Проверка доступа с машины бота:
 
----
+```bash
+curl http://192.168.1.50:9931/v1/models
+```
+
+Если сервер требует ключ — задай `Llama.ApiKey` (уйдёт в заголовке `Authorization`).
+Список моделей и текущая модель показываются в боте кнопкой «ℹ️ О модели»;
+какая модель загружена — решает сам llama.cpp.
 
 ## Автозапуск
 
@@ -264,18 +246,16 @@ ai-telegram-bot/
 | `./ai-telegram-bot --version` | версия |
 | `./ai-telegram-bot --help` | справка по ключам |
 | `./ai-telegram-bot --setup` | мастер настройки |
-| `./ai-telegram-bot --test-models` | список моделей на llama-сервере |
 | `./ai-telegram-bot --test-photo <file_id>` | прогнать фото через модель (проверка зрения) |
 | `./ai-telegram-bot --test-video <путь>` | извлечь кадры из локального видеофайла |
 
-Частые проблемы:
+Возможные проблемы:
 
 - **`409 Conflict`** — запущено два экземпляра бота с одним токеном. Оставь один.
 - **`❌ Токен бота не задан`** — выполни `--setup` или задай `TELEGRAM_BOT_TOKEN`.
 - **«Сервер llama.cpp пока не отвечает»** — проверь `BaseUrl`, что `llama-server` запущен
   и слушает нужный адрес/порт.
 - **Фото отклоняются** — у модели нет зрения (`mmproj`) или `ModelSupport.Images=false`.
-- **«Управление моделями не настроено»** — `Server.Enabled=false` или неверный `ScriptPath`.
 - **Видео не обрабатывается** — не установлен `ffmpeg`.
 - **История не читается после переноса** — забыт `encryption.key`.
 
@@ -290,8 +270,8 @@ dotnet build                       # обычная сборка
 dotnet run                         # запуск из исходников
 
 # релизные архивы под Linux и Windows (self-contained, один файл)
-./scripts/build-release.sh 1.0.0
-# → publish/release/ai-telegram-bot-1.0.0-{linux-x64,win-x64}.zip
+./scripts/build-release.sh 1.1.0
+# → publish/release/ai-telegram-bot-1.1.0-{linux-x64,win-x64}.zip
 ```
 
 Ручная публикация одного файла:
@@ -313,19 +293,17 @@ dotnet publish -c Debug -r linux-x64 --self-contained true \
 ├── Program.cs                    # точка входа, конфиг, диагностика
 ├── Bot/
 │   ├── BotMenu.cs                # инлайн-меню и тексты
-│   └── UpdateRouter.cs           # команды, кнопки, медиа, чаты, модели
+│   └── UpdateRouter.cs           # команды, кнопки, медиа, чаты
 ├── Services/
 │   ├── ChatStore.cs              # SQLite-хранилище сессий
 │   ├── EncryptionService.cs      # AES-256-GCM
 │   ├── LlamaClient.cs            # клиент OpenAI-совместимого API
-│   ├── MediaService.cs           # скачивание и конвертация медиа
-│   └── ServerControlService.cs   # управление моделями (local/ssh)
+│   └── MediaService.cs           # скачивание и конвертация медиа
 ├── Settings/
 │   ├── AppSettings.cs            # модель конфигурации
 │   └── SetupWizard.cs            # мастер --setup
 ├── appsettings.json              # шаблон конфига (без секретов)
 └── scripts/
-    ├── start_qwen4.sh            # менеджер моделей llama.cpp
     ├── ai-telegram-bot.service   # unit для systemd
     └── build-release.sh          # сборка релизов
 ```

@@ -18,7 +18,6 @@ public sealed class UpdateRouter
     private readonly LlamaClient _llama;
     private readonly ChatStore _store;
     private readonly MediaService _media;
-    private readonly ServerControlService _server;
     private readonly AppSettings _settings;
 
     // один запрос к модели одновременно на чат (чтобы контекст не путался)
@@ -31,13 +30,12 @@ public sealed class UpdateRouter
     private volatile bool _modelVision = true;
 
     public UpdateRouter(ITelegramBotClient bot, LlamaClient llama, ChatStore store,
-                        MediaService media, ServerControlService server, AppSettings settings)
+                        MediaService media, AppSettings settings)
     {
         _bot = bot;
         _llama = llama;
         _store = store;
         _media = media;
-        _server = server;
         _settings = settings;
     }
 
@@ -154,9 +152,6 @@ public sealed class UpdateRouter
                 case "/chats":
                     await ShowChatsAsync(chatId, userId, ct);
                     return;
-                case "/models":
-                    await ShowModelsAsync(chatId, ct);
-                    return;
                 case "/help":
                     await _bot.SendMessage(chatId, BotMenu.HelpText(),
                         parseMode: ParseMode.Html,
@@ -267,86 +262,6 @@ public sealed class UpdateRouter
             cancellationToken: ct);
     }
 
-    // ─────────────────────────── модели ───────────────────────────
-
-    private async Task ShowModelsAsync(long chatId, CancellationToken ct)
-    {
-        if (!_server.Enabled)
-        {
-            await _bot.SendMessage(chatId,
-                "⚠️ Управление моделями не настроено: добавь секцию <code>Server</code> в appsettings.json.",
-                parseMode: ParseMode.Html, replyMarkup: BotMenu.MainMenu(), cancellationToken: ct);
-            return;
-        }
-        try
-        {
-            var models = await _server.ListModelsAsync(ct);
-            if (models.Count == 0)
-            {
-                await _bot.SendMessage(chatId, "🤷 На сервере не найдено ни одной модели.",
-                    replyMarkup: BotMenu.MainMenu(), cancellationToken: ct);
-                return;
-            }
-            var current = models.FirstOrDefault(m => m.Current);
-            var text = "🧠 <b>Модели на сервере</b>\n\n" +
-                       (current is null ? "" : $"Сейчас загружена: <b>{current.Name}</b>\n") +
-                       "Нажми на модель, чтобы переключить. Загрузка занимает 1–3 минуты.";
-            await _bot.SendMessage(chatId, text, parseMode: ParseMode.Html,
-                replyMarkup: BotMenu.ModelsList(models), cancellationToken: ct);
-        }
-        catch (Exception ex)
-        {
-            await _bot.SendMessage(chatId,
-                $"⚠️ Не удалось получить список моделей: {ex.Message}",
-                replyMarkup: BotMenu.MainMenu(), cancellationToken: ct);
-        }
-    }
-
-    private async Task SwitchModelAsync(long chatId, int modelId, CancellationToken ct)
-    {
-        List<RemoteModel> models;
-        try
-        {
-            models = await _server.ListModelsAsync(ct);
-        }
-        catch (Exception ex)
-        {
-            await _bot.SendMessage(chatId, $"⚠️ Ошибка связи с сервером: {ex.Message}", cancellationToken: ct);
-            return;
-        }
-
-        var target = models.FirstOrDefault(m => m.Id == modelId);
-        if (target is null)
-        {
-            await _bot.SendMessage(chatId, "⚠️ Модель не найдена — обнови список.", cancellationToken: ct);
-            return;
-        }
-
-        await _bot.SendMessage(chatId,
-            $"⏳ Переключаю на «<b>{target.Name}</b>»…\n\n" +
-            "Сервер остановится и загрузит модель заново — это 1–3 минуты. Бот останется на связи.",
-            parseMode: ParseMode.Html, cancellationToken: ct);
-
-        var ok = await _server.SwitchModelAsync(target.Name, ct);
-        if (ok)
-        {
-            _modelVision = target.Vision;
-            var info = await _llama.GetModelInfoAsync(ct);
-            await _bot.SendMessage(chatId,
-                $"✅ <b>Модель загружена</b>\n🧠 {target.Name}\n" +
-                $"👁 Зрение: {(target.Vision ? "✅ есть" : "❌ нет")}\n" +
-                (info is null ? "" : $"📄 <code>{info}</code>"),
-                parseMode: ParseMode.Html, replyMarkup: BotMenu.MainMenu(), cancellationToken: ct);
-        }
-        else
-        {
-            await _bot.SendMessage(chatId,
-                "❌ Модель не поднялась за отведённое время.\n" +
-                "Проверь лог на сервере: <code>~/logs/serve.log</code>",
-                parseMode: ParseMode.Html, replyMarkup: BotMenu.MainMenu(), cancellationToken: ct);
-        }
-    }
-
     // ─────────────────────────── обработка callback-кнопок ───────────────────────────
 
     private async Task HandleCallbackAsync(CallbackQuery cq, CancellationToken ct)
@@ -362,23 +277,6 @@ public sealed class UpdateRouter
         }
 
         var data = cq.Data ?? "";
-
-        // model:use:<id> — переключение модели на сервере
-        if (data.StartsWith("model:use:"))
-        {
-            if (!_server.Enabled)
-            {
-                await _bot.AnswerCallbackQuery(cq.Id, "Управление моделями не настроено",
-                    showAlert: true, cancellationToken: ct);
-                return;
-            }
-            if (int.TryParse(data["model:use:".Length..], out var modelId))
-            {
-                await _bot.AnswerCallbackQuery(cq.Id, "Переключаю модель…", cancellationToken: ct);
-                await SwitchModelAsync(chatId, modelId, ct);
-            }
-            return;
-        }
 
         // sess:<действие>:<id>
         if (data.StartsWith("sess:"))
@@ -423,10 +321,6 @@ public sealed class UpdateRouter
             case "menu:chats":
                 await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
                 await ShowChatsAsync(chatId, userId, ct);
-                break;
-            case "menu:models":
-                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
-                await ShowModelsAsync(chatId, ct);
                 break;
             case "menu:model":
                 await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);

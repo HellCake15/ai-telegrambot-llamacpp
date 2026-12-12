@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.0.3";
+    public const string Version = "1.1.0";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);
@@ -83,15 +83,6 @@ public static class Program
             return frames.Count > 0 ? 0 : 1;
         }
 
-        // ── диагностика: список моделей с сервера ──
-        if (args.Length >= 1 && args[0] == "--test-models")
-        {
-            var srv = new ServerControlService(settings.Server, settings.Llama);
-            foreach (var m in await srv.ListModelsAsync())
-                Console.WriteLine($"{(m.Current ? "→" : " ")} {m.Id}. {m.Name}  vision={m.Vision}");
-            return 0;
-        }
-
         // ── сервисы ──
         var crypto = new EncryptionService(settings.Storage.KeyPath);
         var store = new ChatStore(settings.Storage, crypto);
@@ -99,8 +90,7 @@ public static class Program
 
         var botClient = new TelegramBotClient(settings.Bot.Token);
         var media = new MediaService(botClient);
-        var serverControl = new ServerControlService(settings.Server, settings.Llama);
-        var router = new UpdateRouter(botClient, llama, store, media, serverControl, settings);
+        var router = new UpdateRouter(botClient, llama, store, media, settings);
 
         // уточняем, поддерживает ли загруженная модель картинки
         var vision = await llama.SupportsImagesAsync();
@@ -168,7 +158,6 @@ public static class Program
         config.GetSection("Llama").Bind(settings.Llama);
         config.GetSection("ModelSupport").Bind(settings.ModelSupport);
         config.GetSection("Storage").Bind(settings.Storage);
-        config.GetSection("Server").Bind(settings.Server);
         return settings;
     }
 
@@ -253,7 +242,6 @@ public static class Program
             Использование:
               ai-telegram-bot                 запустить бота
               ai-telegram-bot --setup         мастер настройки (создаст appsettings.local.json)
-              ai-telegram-bot --test-models   показать модели на llama-сервере
               ai-telegram-bot --test-photo <file_id>   прогнать фото через модель
               ai-telegram-bot --test-video <путь>      извлечь кадры из видеофайла
               ai-telegram-bot --version       версия

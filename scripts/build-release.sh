@@ -33,9 +33,7 @@ for RID in linux-x64 win-x64; do
   cp "$ROOT/appsettings.json" "$STAGE/appsettings.json"
   cp "$ROOT/README.md" "$STAGE/README.md"
   mkdir -p "$STAGE/scripts"
-  cp "$ROOT/scripts/start_qwen4.sh" "$STAGE/scripts/start_qwen4.sh"
   cp "$ROOT/scripts/ai-telegram-bot.service" "$STAGE/scripts/ai-telegram-bot.service"
-  chmod +x "$STAGE/scripts/start_qwen4.sh"
 
   # убираем отладочные артефакты
   rm -f "$STAGE"/*.pdb

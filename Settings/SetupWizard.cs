@@ -37,7 +37,6 @@ public static class SetupWizard
 
         var bot = Section(root, "Bot");
         var llama = Section(root, "Llama");
-        var server = Section(root, "Server");
 
         // ── токен ──
         var token = Ask(
@@ -66,49 +65,15 @@ public static class SetupWizard
             Str(llama["ApiKey"]),
             required: false);
 
-        // ── управление моделями ──
-        var manage = AskBool(
-            "Управлять моделями из Telegram (кнопка «Модели»)?",
-            Bool(server["Enabled"]) ?? false);
-
-        if (manage)
-        {
-            var mode = Ask(
-                "Режим управления: local (бот и llama на одной машине) или ssh",
-                Str(server["Mode"]) is { Length: > 0 } m ? m : "local",
-                required: true,
-                validate: v => v is "local" or "ssh",
-                error: "допустимо только local или ssh");
-
-            server["Enabled"] = true;
-            server["Mode"] = mode;
-            server["ScriptPath"] = Ask(
-                "Путь к скрипту управления моделями на сервере",
-                Str(server["ScriptPath"]) is { Length: > 0 } s ? s : "~/start_qwen4.sh",
-                required: true);
-
-            if (mode == "ssh")
-            {
-                server["Host"] = Ask("SSH-хост llama-сервера", Str(server["Host"]), required: true);
-                server["User"] = Ask("SSH-пользователь", Str(server["User"]), required: true);
-                server["Port"] = AskInt("SSH-порт", (int)(Int(server["Port"]) ?? 22));
-                server["KeyPath"] = Ask(
-                    "Путь к приватному SSH-ключу (пусто — системный ~/.ssh/id_*)",
-                    Str(server["KeyPath"]),
-                    required: false);
-            }
-        }
-        else
-        {
-            server["Enabled"] = false;
-        }
-
         // ── запись ──
         bot["Token"] = token;
         bot["Whitelist"] = new JsonArray(whitelist.Select(id => (JsonNode)JsonValue.Create(id)).ToArray());
         llama["BaseUrl"] = baseUrl;
         if (apiKey.Length > 0) llama["ApiKey"] = apiKey;
         else llama.Remove("ApiKey");
+
+        // старая секция управления моделями больше не используется
+        root.Remove("Server");
 
         var json = root.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
         File.WriteAllText(localPath, json);
