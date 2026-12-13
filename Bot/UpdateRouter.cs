@@ -1422,6 +1422,10 @@ public sealed class UpdateRouter
     {
         var gate = _chatLocks.GetOrAdd(chatId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(ct);
+
+        // «печатает…» на всё время обработки: скачивание медиа и ожидание модели
+        using var typing = new TypingIndicator(_bot, chatId);
+        typing.Start();
         try
         {
             // 1. собираем сообщение пользователя (текст + media data-URL)
@@ -1546,8 +1550,7 @@ public sealed class UpdateRouter
             Console.WriteLine($"📥 чат {chatId}: частей={userMsg.Parts.Count}, картинок={imgs}, " +
                               $"видео={userMsg.Parts.Count(p => p.VideoUrl is not null)}, аудио={userMsg.Parts.Count(p => p.AudioUrl is not null)}");
 
-            // 2. показываем "печатает…"
-            await _bot.SendChatAction(chatId, ChatAction.Typing, cancellationToken: ct);
+            // 2. индикатор «печатает…» уже включён выше и обновляется каждые 4 секунды
 
             // 3. грузим активную сессию + системную роль, добавляем новое сообщение
             var sessionId = await _store.GetOrCreateActiveSessionAsync(ownerId, ct);

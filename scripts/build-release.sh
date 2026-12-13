@@ -34,6 +34,8 @@ for RID in linux-x64 win-x64; do
   cp "$ROOT/README.md" "$STAGE/README.md"
   mkdir -p "$STAGE/scripts"
   cp "$ROOT/scripts/ai-telegram-bot.service" "$STAGE/scripts/ai-telegram-bot.service"
+  cp "$ROOT/scripts/start-models.sh" "$STAGE/scripts/start-models.sh"
+  chmod +x "$STAGE/scripts/start-models.sh"
 
   # убираем отладочные артефакты
   rm -f "$STAGE"/*.pdb

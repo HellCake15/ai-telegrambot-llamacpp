@@ -54,6 +54,17 @@ llama-server -m /path/to/model.gguf --host 0.0.0.0 --port 9931 -c 8192
 curl http://127.0.0.1:9931/v1/models
 ```
 
+Если моделей много и не хочется каждый раз вспоминать флаги, в архиве есть
+`scripts/start-models.sh` — простой запуск моделей в фоне:
+
+```bash
+./scripts/start-models.sh list        # какие модели найдены
+./scripts/start-models.sh start 1     # запустить первую в фоне
+./scripts/start-models.sh status      # pid, порт и ответ /v1/models
+./scripts/start-models.sh stop        # остановить
+./scripts/start-models.sh logs -f     # лог сервера
+```
+
 ### 2. Скачай релиз
 
 Возьми архив из [Releases](https://github.com/HellCake15/ai-telegrambot-llamacpp/releases):
@@ -535,8 +546,8 @@ dotnet build                       # обычная сборка
 dotnet run                         # запуск из исходников
 
 # релизные архивы под Linux и Windows (self-contained, один файл)
-./scripts/build-release.sh 1.2.3
-# → publish/release/ai-telegram-bot-1.2.3-{linux-x64,win-x64}.zip
+./scripts/build-release.sh 1.2.4
+# → publish/release/ai-telegram-bot-1.2.4-{linux-x64,win-x64}.zip
 ```
 
 Ручная публикация одного файла:
@@ -575,6 +586,7 @@ dotnet publish -c Debug -r linux-x64 --self-contained true \
 ├── appsettings.json              # шаблон конфига (без секретов)
 └── scripts/
     ├── ai-telegram-bot.service   # unit для systemd
+    ├── start-models.sh           # запуск моделей llama.cpp в фоне
     └── build-release.sh          # сборка релизов
 ```
 

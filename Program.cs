@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.2.3";
+    public const string Version = "1.2.4";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);
@@ -143,18 +143,16 @@ public static class Program
             DropPendingUpdates = true,
         };
 
+        // Обновления обрабатываем параллельно: пока модель думает над длинным
+        // ответом в одном чате, бот продолжает принимать сообщения из других.
+        using var updateSlots = new SemaphoreSlim(8, 8);
+
         botClient.StartReceiving(
             updateHandler: (bot, update, ct) =>
             {
-                try
-                {
-                    return router.HandleUpdateAsync(update, ct);
-                }
-                catch (Exception ex)
-                {
-                    Console.WriteLine($"Ошибка обновления: {ex.Message}");
-                    return Task.CompletedTask;
-                }
+                // возвращаем управление сразу, чтобы polling не ждал генерацию
+                _ = HandleUpdateSafeAsync(router, update, ct, updateSlots);
+                return Task.CompletedTask;
             },
             errorHandler: (bot, ex, ct) =>
             {
@@ -167,6 +165,40 @@ public static class Program
         Console.WriteLine("⏳ Ожидаю сообщения… (Ctrl+C — остановка)");
         await Task.Delay(Timeout.Infinite, cts.Token);
         return 0;
+    }
+
+    /// <summary>
+    /// Обрабатывает обновление в фоне. Ограничиваем число одновременных задач,
+    /// чтобы не заваливать llama.cpp, и ловим все исключения — polling не должен падать.
+    /// </summary>
+    private static async Task HandleUpdateSafeAsync(UpdateRouter router, Update update,
+        CancellationToken ct, SemaphoreSlim slots)
+    {
+        try
+        {
+            await slots.WaitAsync(ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return;
+        }
+
+        try
+        {
+            await router.HandleUpdateAsync(update, ct).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // останавливаемся — штатное завершение
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"Ошибка обновления: {ex}");
+        }
+        finally
+        {
+            slots.Release();
+        }
     }
 
     // ─────────────────────────── конфигурация ───────────────────────────
