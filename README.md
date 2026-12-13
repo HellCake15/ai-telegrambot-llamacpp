@@ -1,11 +1,11 @@
 # ai-telegram-bot-llamacpp
 
 Telegram-бот для общения с **локальной** нейросетью через [llama.cpp](https://github.com/ggml-org/llama.cpp).
-Без облаков и подписок: модель крутится у тебя на машине, бот лишь передаёт запросы по
-OpenAI-совместимому API.
+Модель крутится у тебя на машине, бот лишь передаёт запросы по OpenAI-совместимому API.
+Доступ можно закрыть белым списком или продавать за Telegram Stars.
 
 <p align="center">
-  <b>Whitelist по Telegram ID · зашифрованная история · несколько чатов · фото и видео · любой OpenAI-совместимый сервер по IP и порту</b>
+  <b>Whitelist по Telegram ID · модели · системные роли · Telegram Stars · группы · админ-панель · API рекламы · зашифрованная история · фото и видео</b>
 </p>
 
 ---
@@ -19,6 +19,15 @@ OpenAI-совместимому API.
   на кадры через `ffmpeg`; поддержка зрения определяется у модели автоматически.
 - 🌐 **Любой OpenAI-совместимый сервер** — бот подключается по IP и порту: llama.cpp,
   vLLM, LM Studio, text-generation-webui и т.п., локально или по сети.
+- 🧠 **Модели** — кнопка «Модели»: список из конфига и/или из `/v1/models`; выбор
+  запоминается, переключаться можно без SSH и перезапуска.
+- 🎭 **Системные роли** — готовые пресеты и своя роль для каждого пользователя/чата.
+- ⭐ **Telegram Stars** — подписка с датой окончания, доступ навсегда или цены на
+  отдельные модели; режим и цены задаёт владелец в конфиге.
+- 👥 **Группы** — работа по упоминанию, доступ только у своих, случайные реплики.
+- 🛠 **Админ-панель** — нагрузка, температура, RAM/диск, аптайм; перезагрузка и
+  выключение машины из Telegram.
+- 📣 **API рекламы** — локальный HTTP-эндпоинт для рассылки в чаты и группы.
 - ⚙️ **Гибкая настройка** — JSON-конфиг, отдельный файл с секретами, переменные окружения,
   интерактивный мастер `--setup`.
 - 🪶 **Self-contained** — для запуска не нужен .NET: в релизах готовые сборки под Linux и Windows.
@@ -110,7 +119,8 @@ ai-telegram-bot.exe        # Windows
 
 1. `appsettings.json` — шаблон из релиза, **без секретов**;
 2. `appsettings.local.json` — твои личные настройки (создаётся `--setup`, в git не попадает);
-3. переменные окружения — `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WHITELIST`, `LLAMA_BASE_URL`, `LLAMA_API_KEY`.
+3. переменные окружения — `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WHITELIST`, `LLAMA_BASE_URL`,
+   `LLAMA_API_KEY`, `TELEGRAM_ADMIN_IDS`, `ADS_API_KEY`.
 
 ### Параметры
 
@@ -130,6 +140,29 @@ ai-telegram-bot.exe        # Windows
 | `Storage` | `DbPath` | `data/chats.db` | Файл базы (относительно папки бота) |
 | `Storage` | `KeyPath` | `data/encryption.key` | Ключ шифрования |
 | `Storage` | `MaxContextMessages` | `20` | Сколько сообщений держать в контексте |
+| `Models` | `Enabled` | `true` | Показывать кнопку «Модели» |
+| `Models` | `AutoFromServer` | `true` | Добавлять модели из `/v1/models` |
+| `Models` | `List` | `[]` | Свои модели: `Name`, `BaseUrl`, `Model`, `PriceStars` |
+| `Welcome` | `Text` | `""` | Текст на `/start` (HTML); пусто = стандартный |
+| `Welcome` | `PhotoPath` / `PhotoUrl` | `""` | Картинка к приветствию (файл или ссылка) |
+| `Prompts` | `AllowUserChange` | `true` | Разрешить пользователям менять роль |
+| `Prompts` | `Presets` | `[]` | Готовые роли: `Name`, `Text` |
+| `Admin` | `Ids` | `[]` | Telegram ID админов; пусто = первый из whitelist |
+| `Admin` | `AllowReboot` | `false` | Разрешить перезагрузку/выключение |
+| `Access` | `Mode` | `free` | `free` / `subscription` / `lifetime` / `both` |
+| `Access` | `SubscriptionDays` | `30` | Длина подписки в днях |
+| `Access` | `SubscriptionPrice` | `100` | Цена подписки в звёздах |
+| `Access` | `LifetimePrice` | `500` | Цена доступа навсегда |
+| `Access` | `WhitelistPrice` | `0` | Цена покупного whitelist; 0 = как `LifetimePrice` |
+| `Groups` | `RequireMention` | `true` | Отвечать только на упоминание |
+| `Groups` | `RequireAllowedInviter` | `true` | Выходить, если добавил человек без доступа |
+| `Groups` | `OnlyAllowedCanAsk` | `true` | Отвечать только тем, у кого есть доступ |
+| `RandomChatter` | `Enabled` | `true` | Разрешить случайные реплики в группах |
+| `RandomChatter` | `MinMinutes` / `MaxMinutes` | `120` / `480` | Интервал между репликами |
+| `RandomChatter` | `MaxPerDay` | `3` | Максимум реплик в день |
+| `Ads` | `Enabled` | `false` | Включить HTTP-API рекламы |
+| `Ads` | `Host` / `Port` | `127.0.0.1` / `8099` | Адрес API |
+| `Ads` | `ApiKey` | `""` | Ключ доступа к API |
 
 Относительные пути (`data/...`) считаются от каталога бота, а не от текущей папки —
 бот можно запускать откуда угодно.
@@ -166,6 +199,237 @@ curl http://192.168.1.50:9931/v1/models
 Если сервер требует ключ — задай `Llama.ApiKey` (уйдёт в заголовке `Authorization`).
 Список моделей и текущая модель показываются в боте кнопкой «ℹ️ О модели»;
 какая модель загружена — решает сам llama.cpp.
+
+---
+
+## Модели и роутер llama.cpp
+
+Кнопка **🧠 Модели** (`/models`) показывает список моделей и запоминает выбор
+за пользователем, а в группе — за группой. Поддерживаются оба способа.
+
+### 1. Роутер llama.cpp (рекомендуется)
+
+Один процесс, много GGUF, загрузка нужной модели по имени:
+
+```bash
+llama serve \
+  --models-dir ~/models \                 # каталог с .gguf
+  --models-max 1 \                        # держать в памяти одну модель
+  --host 0.0.0.0 --port 9931
+```
+
+- `GET /v1/models` — все модели из каталога;
+- `"model": "<имя>"` в запросе — llama сама подгрузит нужную (с `--models-max 1`
+  выгрузит предыдущую);
+- `--metrics`, `--props`, `--slots` включают эндпоинты для админ-панели.
+
+Необязательный пресет параметров на каждую модель (`--models-preset presets.ini`):
+
+```ini
+[model-name]
+ctx-size = 32768
+n-gpu-layers = 99
+mmproj = /path/to/mmproj.gguf
+```
+
+Бот подхватит такие модели сам, если `Models.AutoFromServer = true`.
+
+### 2. Несколько инстансов и список адресов
+
+Каждый llama на своём порту, бот просто переключает `BaseUrl`:
+
+```json
+"Models": {
+  "Enabled": true,
+  "AutoFromServer": false,
+  "List": [
+    { "Name": "Основная", "BaseUrl": "http://127.0.0.1:9931", "Model": "", "Description": "Qwen4 35B" },
+    { "Name": "Быстрая", "BaseUrl": "http://192.168.1.50:9932", "ApiKey": "sk-...", "Model": "qwen3-8b", "PriceStars": 50 },
+    { "BaseUrl": "https://api.example.com", "ApiKey": "sk-...", "Model": "gpt-4o-mini" }
+  ]
+}
+```
+
+| Поле | Значение |
+|---|---|
+| `Name` | подпись на кнопке; можно не писать — возьмётся из `Model` или из адреса |
+| `BaseUrl` | хост сервера; пусто = `Llama.BaseUrl` |
+| `ApiKey` | API-ключ этого сервера; пусто = `Llama.ApiKey` |
+| `Model` | имя модели в API; пусто = модель по умолчанию |
+| `Description` | описание (показывается в списке) |
+| `PriceStars` | цена доступа к модели в звёздах (0 = бесплатно) |
+
+Так можно держать в одном списке и локальную llama, и машину в сети, и облачный
+OpenAI-совместимый сервер — у каждого свой хост и свой ключ. Ключи в лог не пишутся.
+
+Выбор хранится в `profiles.model`, поэтому после перезапуска бота остаётся прежним.
+Кнопка «🌐 По умолчанию» сбрасывает выбор.
+
+---
+
+## Системные роли
+
+`Prompts.Presets` — готовые роли, `Prompts.AllowUserChange` — разрешить их менять.
+Пользователь открывает **🎭 Роль** (`/role`) и выбирает пресет, пишет свою роль
+текстом или сбрасывает к роли по умолчанию (`Bot.SystemPrompt`).
+
+```json
+"Prompts": {
+  "AllowUserChange": true,
+  "Presets": [
+    { "Name": "Программист", "Text": "Ты — опытный программист. Давай конкретные решения и код." },
+    { "Name": "Кратко", "Text": "Отвечай 1–3 предложениями, без воды." }
+  ]
+}
+```
+
+Роль хранится в `profiles.prompt` (в группе — своя для группы).
+
+---
+
+## Платный доступ (Telegram Stars)
+
+Режим продажи задаёт владелец в конфиге:
+
+| `Access.Mode` | Что продаётся |
+|---|---|
+| `free` | ничего: только белый список (по умолчанию) |
+| `subscription` | подписка на `SubscriptionDays` дней |
+| `lifetime` | разовая покупка доступа навсегда |
+| `whitelist` | гость покупает звёздами место в белом списке (навсегда) |
+| `both` | подписка + навсегда |
+| `all` | подписка + навсегда + покупной whitelist |
+
+```json
+"Access": {
+  "Mode": "all",
+  "SubscriptionDays": 30,
+  "SubscriptionPrice": 100,
+  "LifetimePrice": 500,
+  "WhitelistPrice": 800
+}
+```
+
+- Белый список из конфига и админы получают доступ всегда, без оплаты.
+- **Покупной whitelist**: после оплаты ID автоматически записывается в таблицу
+  `whitelist` и человек считается своим — меню, группы, доступ навсегда. Звёзды
+  за покупку получает владелец бота (Telegram Stars), отдельная настройка не нужна.
+- Цены — в звёздах; `0` = бесплатная активация (удобно для теста).
+- Подписка хранится датой окончания в БД; продление считается от
+  `max(сейчас, дата окончания)`, то есть не сгорает.
+- Покупка модели (`PriceStars`) — навсегда и отдельно от доступа к боту.
+- Оплата только в личке; в группе бот попросит оформить её в личном чате.
+- `/buy` или **🎟 Доступ** — витрина; успешные платежи пишутся в таблицу `payments`.
+
+---
+
+## Группы
+
+Добавь бота в группу — он запомнит её и будет отвечать:
+
+- **«@бот, что такое X»** — отвечает на вопрос (само упоминание из текста вырезается);
+- **«@бот» под фото/GIF/стикером/видео** — читает и разбирает вложение;
+- **@бот ответом (реплаем) на чужое сообщение** — без текста читает именно это сообщение
+  и отвечает на него;
+- **просто «@бот» без текста** — показывает меню;
+- только когда его упомянули `@username` или ответили на его сообщение (`RequireMention`);
+- **меню не показывается тем, кого нет в белом списке/без доступа** — им бот отвечает
+  отказом (`OnlyAllowedCanAsk`);
+- если добавивший бота человек сам без доступа — бот скажет об этом и выйдет
+  (поставь `RequireAllowedInviter = false`, чтобы этого не делать);
+- `/start`, `/help`, `/model`, `/models`, `/role`, `/settings` работают и в группе.
+
+```json
+"Groups": {
+  "Enabled": true,
+  "RequireMention": true,
+  "RequireAllowedInviter": true,
+  "OnlyAllowedCanAsk": true
+}
+```
+
+**Случайные реплики** включаются в «⚙️ Настройки» группы: бот раз в
+`MinMinutes…MaxMinutes` минут пишет короткую реплику по контексту, но не больше
+`MaxPerDay` в день.
+
+```json
+"RandomChatter": {
+  "Enabled": true,
+  "MinMinutes": 120,
+  "MaxMinutes": 480,
+  "MaxPerDay": 3,
+  "ContextMessages": 8
+}
+```
+
+---
+
+## Админ-панель
+
+`Admin.Ids` — Telegram ID администраторов (пусто = первый из `Bot.Whitelist`).
+Кнопка **🛠 Админка** (или `/admin`) показывает:
+
+- состояние llama.cpp: адрес, модель, занятые слоты (`--slots`);
+- нагрузку, ядра, RAM, диск, температуру (`/sys/class/thermal`), аптайм;
+- перезагрузку и выключение машины с подтверждением.
+
+```json
+"Admin": {
+  "Ids": [ 1719148327 ],
+  "AllowReboot": true,
+  "RebootCommand": "sudo -n systemctl reboot",
+  "ShutdownCommand": "sudo -n systemctl poweroff"
+}
+```
+
+Управление питанием работает только на Linux и только если `sudo` не спрашивает
+пароль. Одна строка в `sudoers` (`sudo visudo -f /etc/sudoers.d/ai-telegram-bot`):
+
+```
+hellcake15 ALL=(root) NOPASSWD: /usr/bin/systemctl reboot, /usr/bin/systemctl poweroff
+```
+
+Путь к `systemctl` сверь с `command -v systemctl`. `AllowReboot = false`
+полностью выключает управление питанием, даже для админа.
+
+Ту же статистику без Telegram можно посмотреть командой `--test-stats`.
+
+---
+
+## API рекламы
+
+Локальный HTTP-эндпоинт для рассылки объявлений в чаты и группы, где бот уже есть.
+
+```json
+"Ads": {
+  "Enabled": true,
+  "Host": "127.0.0.1",
+  "Port": 8099,
+  "ApiKey": "длинный-случайный-ключ"
+}
+```
+
+```bash
+# в конкретный чат
+curl -s http://127.0.0.1:8099/ad \
+  -H "X-Api-Key: ключ" -H "Content-Type: application/json" \
+  -d '{"text": "Привет из рекламного API", "chat_id": 1719148327}'
+
+# во все известные группы
+curl -s http://127.0.0.1:8099/ad \
+  -H "X-Api-Key: ключ" -H "Content-Type: application/json" \
+  -d '{"text": "Объявление", "groups": true}'
+
+# во все известные чаты, с картинкой
+curl -s http://127.0.0.1:8099/ad \
+  -H "X-Api-Key: ключ" -H "Content-Type: application/json" \
+  -d '{"photo": "https://example.com/banner.jpg", "text": "Акция", "all": true}'
+```
+
+Ответ: `{"sent": 3, "failed": 0, "targets": 3}`. `GET /health` → `{"ok":true}`.
+API слушает только `127.0.0.1` по умолчанию; наружу не выставляй без ключа и firewall.
+С пустым `Ads.ApiKey` (или env `ADS_API_KEY`) API не запускается — это защита.
+Рассылка из самой админки (**📣 Рассылка в группы**) делает то же самое без HTTP.
 
 ## Автозапуск
 
@@ -248,6 +512,7 @@ ai-telegram-bot/
 | `./ai-telegram-bot --setup` | мастер настройки |
 | `./ai-telegram-bot --test-photo <file_id>` | прогнать фото через модель (проверка зрения) |
 | `./ai-telegram-bot --test-video <путь>` | извлечь кадры из локального видеофайла |
+| `./ai-telegram-bot --test-stats` | нагрузка, RAM, диск, температура, аптайм, состояние llama.cpp |
 
 Возможные проблемы:
 
@@ -270,8 +535,8 @@ dotnet build                       # обычная сборка
 dotnet run                         # запуск из исходников
 
 # релизные архивы под Linux и Windows (self-contained, один файл)
-./scripts/build-release.sh 1.1.0
-# → publish/release/ai-telegram-bot-1.1.0-{linux-x64,win-x64}.zip
+./scripts/build-release.sh 1.2.3
+# → publish/release/ai-telegram-bot-1.2.3-{linux-x64,win-x64}.zip
 ```
 
 Ручная публикация одного файла:
@@ -293,12 +558,17 @@ dotnet publish -c Debug -r linux-x64 --self-contained true \
 ├── Program.cs                    # точка входа, конфиг, диагностика
 ├── Bot/
 │   ├── BotMenu.cs                # инлайн-меню и тексты
-│   └── UpdateRouter.cs           # команды, кнопки, медиа, чаты
+│   └── UpdateRouter.cs           # команды, кнопки, медиа, чаты, группы, оплата, админка
 ├── Services/
 │   ├── ChatStore.cs              # SQLite-хранилище сессий
+│   ├── ChatStore.Extras.cs       # профили, покупки, группы, известные чаты, платежи
 │   ├── EncryptionService.cs      # AES-256-GCM
-│   ├── LlamaClient.cs            # клиент OpenAI-совместимого API
-│   └── MediaService.cs           # скачивание и конвертация медиа
+│   ├── LlamaClient.cs            # клиент OpenAI-совместимого API (несколько адресов)
+│   ├── ModelCatalog.cs           # список моделей: конфиг + /v1/models
+│   ├── MediaService.cs           # скачивание и конвертация медиа
+│   ├── AdminService.cs           # статистика машины, reboot/shutdown
+│   ├── AdsServer.cs              # HTTP-API рассылки
+│   └── RandomChatterService.cs   # случайные реплики в группах
 ├── Settings/
 │   ├── AppSettings.cs            # модель конфигурации
 │   └── SetupWizard.cs            # мастер --setup

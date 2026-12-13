@@ -37,7 +37,7 @@ public sealed record ChatSessionInfo(long Id, string Title, DateTime Updated, in
 /// Хранилище чатов: SQLite. Каждый пользователь может держать несколько чатов-сессий;
 /// содержимое каждой сессии шифруется AES-256-GCM — в базе только зашифрованный blob.
 /// </summary>
-public sealed class ChatStore
+public sealed partial class ChatStore
 {
     private static readonly JsonSerializerOptions JsonOpts = new();
     private readonly string _connString;
@@ -68,6 +68,52 @@ public sealed class ChatStore
                 CREATE TABLE IF NOT EXISTS user_state (
                     user_id    INTEGER PRIMARY KEY,
                     session_id INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS profiles (
+                    user_id        INTEGER PRIMARY KEY,
+                    prompt         TEXT,
+                    model          TEXT,
+                    access_until   TEXT,
+                    lifetime       INTEGER NOT NULL DEFAULT 0,
+                    random_chatter INTEGER NOT NULL DEFAULT 0,
+                    last_seen      TEXT
+                );
+                CREATE TABLE IF NOT EXISTS model_purchases (
+                    user_id      INTEGER NOT NULL,
+                    model_key    TEXT    NOT NULL,
+                    purchased_at TEXT    NOT NULL,
+                    PRIMARY KEY (user_id, model_key)
+                );
+                CREATE TABLE IF NOT EXISTS group_settings (
+                    chat_id        INTEGER PRIMARY KEY,
+                    title          TEXT,
+                    random_chatter INTEGER NOT NULL DEFAULT 0,
+                    enabled_by     INTEGER,
+                    last_random    TEXT,
+                    random_count   INTEGER NOT NULL DEFAULT 0,
+                    random_day     TEXT
+                );
+                CREATE TABLE IF NOT EXISTS known_chats (
+                    chat_id  INTEGER PRIMARY KEY,
+                    kind     TEXT    NOT NULL,
+                    title    TEXT,
+                    added_by INTEGER,
+                    added_at TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS payments (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id    INTEGER NOT NULL,
+                    kind       TEXT    NOT NULL,
+                    target     TEXT,
+                    stars      INTEGER NOT NULL,
+                    charge_id  TEXT,
+                    created_at TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS whitelist (
+                    user_id  INTEGER PRIMARY KEY,
+                    added_at TEXT    NOT NULL,
+                    source   TEXT,
+                    stars    INTEGER NOT NULL DEFAULT 0
                 );
                 """;
             cmd.ExecuteNonQuery();

@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.1.0";
+    public const string Version = "1.2.3";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);
@@ -46,6 +46,15 @@ public static class Program
 
         if (!ValidateSettings(settings))
             return 2;
+
+        // ── диагностика: статистика машины и llama.cpp ──
+        if (args.Length >= 1 && args[0] == "--test-stats")
+        {
+            var stats = await new AdminService(settings.Admin, settings.Llama,
+                new LlamaClient(settings.Llama)).GetStatsAsync();
+            Console.WriteLine(stats);
+            return 0;
+        }
 
         // ── диагностика: прогнать фото через тот же путь, что и в бою ──
         if (args.Length >= 2 && args[0] == "--test-photo")
@@ -87,10 +96,12 @@ public static class Program
         var crypto = new EncryptionService(settings.Storage.KeyPath);
         var store = new ChatStore(settings.Storage, crypto);
         var llama = new LlamaClient(settings.Llama);
+        var catalog = new ModelCatalog(settings, llama);
+        var admin = new AdminService(settings.Admin, settings.Llama, llama);
 
         var botClient = new TelegramBotClient(settings.Bot.Token);
         var media = new MediaService(botClient);
-        var router = new UpdateRouter(botClient, llama, store, media, settings);
+        var router = new UpdateRouter(botClient, llama, store, media, catalog, admin, settings);
 
         // уточняем, поддерживает ли загруженная модель картинки
         var vision = await llama.SupportsImagesAsync();
@@ -98,12 +109,16 @@ public static class Program
 
         // ── проверка соединения ──
         var me = await botClient.GetMe();
+        router.SetBotIdentity(me.Id, me.Username);
         Console.WriteLine($"✅ Бот @{me.Username} запущен. ID в белом списке: {settings.Bot.Whitelist.Length} шт.");
         Console.WriteLine($"🧠 llama.cpp: {settings.Llama.BaseUrl}");
         var model = await llama.GetModelInfoAsync();
         Console.WriteLine(model is null
             ? "⚠️ Сервер llama.cpp пока не отвечает (бот всё равно работает)."
             : $"🧠 Модель: {model}");
+        Console.WriteLine($"⭐ Доступ: {(settings.Access.IsPaid ? settings.Access.NormalizedMode : "free")}" +
+                          (settings.Access.IsPaid ? $", подписка {settings.Access.SubscriptionDays} дн." : ""));
+        Console.WriteLine($"👑 Админов: {(settings.Admin.Ids.Length > 0 ? settings.Admin.Ids.Length : 1)}");
 
         // гарантированный long-polling (убираем webhook, если кто-то ставил)
         await botClient.DeleteWebhook();
@@ -111,9 +126,20 @@ public static class Program
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
+        // рекламный API и фоновый «болтун» в группах
+        var ads = new AdsServer(settings.Ads, botClient, store);
+        ads.Start(cts.Token);
+        _ = new RandomChatterService(botClient, store, llama, settings).RunAsync(cts.Token);
+
         var receiverOptions = new ReceiverOptions
         {
-            AllowedUpdates = [UpdateType.Message, UpdateType.CallbackQuery],
+            AllowedUpdates =
+            [
+                UpdateType.Message,
+                UpdateType.CallbackQuery,
+                UpdateType.PreCheckoutQuery,
+                UpdateType.MyChatMember,
+            ],
             DropPendingUpdates = true,
         };
 
@@ -158,6 +184,14 @@ public static class Program
         config.GetSection("Llama").Bind(settings.Llama);
         config.GetSection("ModelSupport").Bind(settings.ModelSupport);
         config.GetSection("Storage").Bind(settings.Storage);
+        config.GetSection("Models").Bind(settings.Models);
+        config.GetSection("Welcome").Bind(settings.Welcome);
+        config.GetSection("Prompts").Bind(settings.Prompts);
+        config.GetSection("Admin").Bind(settings.Admin);
+        config.GetSection("Access").Bind(settings.Access);
+        config.GetSection("Groups").Bind(settings.Groups);
+        config.GetSection("RandomChatter").Bind(settings.RandomChatter);
+        config.GetSection("Ads").Bind(settings.Ads);
         return settings;
     }
 
@@ -189,6 +223,20 @@ public static class Program
 
         if (Env("LLAMA_API_KEY") is { } apiKey)
             settings.Llama.ApiKey = apiKey;
+
+        if (Env("TELEGRAM_ADMIN_IDS") is { } admins)
+        {
+            var ids = admins
+                .Split([',', ';', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .Select(s => long.TryParse(s, out var id) ? id : (long?)null)
+                .Where(id => id.HasValue)
+                .Select(id => id!.Value)
+                .ToArray();
+            if (ids.Length > 0) settings.Admin.Ids = ids;
+        }
+
+        if (Env("ADS_API_KEY") is { } adsKey)
+            settings.Ads.ApiKey = adsKey;
     }
 
     /// <summary>Относительные пути в конфиге считаем от каталога бота, а не от текущей папки.</summary>
@@ -244,6 +292,7 @@ public static class Program
               ai-telegram-bot --setup         мастер настройки (создаст appsettings.local.json)
               ai-telegram-bot --test-photo <file_id>   прогнать фото через модель
               ai-telegram-bot --test-video <путь>      извлечь кадры из видеофайла
+              ai-telegram-bot --test-stats             статистика машины и llama.cpp
               ai-telegram-bot --version       версия
               ai-telegram-bot --help          эта справка
 
