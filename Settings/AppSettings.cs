@@ -92,6 +92,8 @@ public class AccessSettings
     public int LifetimePrice { get; set; } = 500;
     /// <summary>Цена покупки белого списка. 0 = как LifetimePrice.</summary>
     public int WhitelistPrice { get; set; } = 0;
+    /// <summary>Показывать пункт «Доступ» в меню и принимать /buy.</summary>
+    public bool ShowMenu { get; set; } = true;
 
     public string NormalizedMode => (Mode ?? "").Trim().ToLowerInvariant();
     public bool IsPaid => NormalizedMode is not ("" or "free" or "none" or "off");
@@ -131,6 +133,66 @@ public class AdsSettings
     public string ApiKey { get; set; } = "";
 }
 
+/// <summary>
+/// Канал: бот публикует посты (текст от модели и/или мемы из своей коллекции).
+/// Управлять каналом может отдельная роль (не весь белый список).
+/// </summary>
+public class ChannelSettings
+{
+    /// <summary>Главный выключатель функции в конфиге.</summary>
+    public bool Enabled { get; set; } = false;    /// <summary>Разрешать канал только тем, у кого есть доступ/подписка.</summary>
+    public bool RequireSubscription { get; set; } = false;
+    /// <summary>Автопостинг включён по умолчанию для новых каналов.</summary>
+    public bool AutoPost { get; set; } = false;
+    public int MinMinutes { get; set; } = 180;
+    public int MaxMinutes { get; set; } = 720;
+    public int MaxPerDay { get; set; } = 4;
+    /// <summary>Вероятность, что пост будет мемом (0–100).</summary>
+    public int MemeChance { get; set; } = 50;
+    /// <summary>Разрешить текстовые посты от модели.</summary>
+    public bool Texts { get; set; } = true;
+    /// <summary>Разрешить мемы.</summary>
+    public bool Memes { get; set; } = true;
+    /// <summary>Системная роль для текстов в канале (можно менять из бота).</summary>
+    public string Prompt { get; set; } =
+        "Ты — автор Telegram-канала. Напиши один короткий живой пост до 500 символов. " +
+        "Без приветствий, без пояснений, без markdown — только сам текст поста.";
+    /// <summary>Каталог с файлами мемов (относительно каталога бота).</summary>
+    public string MemesDir { get; set; } = "memes";
+    /// <summary>Подпись к мему (пусто = без подписи).</summary>
+    public string MemeCaption { get; set; } = "";
+}
+
+/// <summary>
+/// Бета-функция: проекты и код в отдельной песочнице. По умолчанию выключена.
+/// Бот может принять архив, распаковать его, определить тип проекта,
+/// собрать/проверить и изменить файлы по просьбе пользователя.
+/// </summary>
+public class SandboxSettings
+{
+    /// <summary>Бета-функция выключена по умолчанию.</summary>
+    public bool Enabled { get; set; } = false;
+    /// <summary>Каталог, где живут песочницы (относительно каталога бота).</summary>
+    public string RootDir { get; set; } = "sandbox";
+    /// <summary>Максимальный размер архива, МБ (Telegram отдаёт ботам до 20 МБ).</summary>
+    public int MaxUploadMB { get; set; } = 20;
+    /// <summary>Максимальное число файлов в проекте.</summary>
+    public int MaxFiles { get; set; } = 3000;
+    /// <summary>Максимум символов исходников, которые уходят модели.</summary>
+    public int MaxContextChars { get; set; } = 24000;
+    /// <summary>Таймаут сборки/команды, минут.</summary>
+    public int TimeoutMinutes { get; set; } = 5;
+    /// <summary>
+    /// Запускать обнаруженную команду сборки после правок.
+    /// Сами команды выполняются в песочнице (bubblewrap, если установлен).
+    /// </summary>
+    public bool BuildAfterEdit { get; set; } = true;
+    /// <summary>Разрешить сетевое окружение внутри песочницы (для npm/dotnet restore).</summary>
+    public bool Network { get; set; } = false;
+    /// <summary>Разрешить выполнять команды, которые предложила модель.</summary>
+    public bool AllowModelCommands { get; set; } = false;
+}
+
 public class AppSettings
 {
     public BotSettings Bot { get; set; } = new();
@@ -145,4 +207,6 @@ public class AppSettings
     public GroupsSettings Groups { get; set; } = new();
     public RandomChatterSettings RandomChatter { get; set; } = new();
     public AdsSettings Ads { get; set; } = new();
+    public ChannelSettings Channel { get; set; } = new();
+    public SandboxSettings Sandbox { get; set; } = new();
 }

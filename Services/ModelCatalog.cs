@@ -15,16 +15,19 @@ public sealed record ModelOption(
     bool FromServer);
 
 /// <summary>
-/// Объединяет модели из конфига (Models.List) и модели, которые отдаёт сам сервер
-/// (/v1/models). Ключ модели короткий — он хранится в профиле и в callback-кнопках.
+/// Объединяет модели из конфига (Models.List) и модели из списка сервера
+/// (таблица server_models, которую наполняет опрос /v1/models и ручное добавление).
+/// Ключ модели короткий — он хранится в профиле и в callback-кнопках.
 /// </summary>
-public sealed class ModelCatalog(AppSettings settings, LlamaClient llama)
+public sealed class ModelCatalog(AppSettings settings, LlamaClient llama, ChatStore store)
 {
     private readonly AppSettings _settings = settings;
     private readonly LlamaClient _llama = llama;
+    private readonly ChatStore _store = store;
     private readonly SemaphoreSlim _lock = new(1, 1);
     private List<ModelOption>? _cache;
     private DateTime _cacheAt;
+    private DateTime _lastSync = DateTime.MinValue;
 
     public bool Enabled => _settings.Models.Enabled;
 
@@ -49,6 +52,68 @@ public sealed class ModelCatalog(AppSettings settings, LlamaClient llama)
         {
             _lock.Release();
         }
+    }
+
+    /// <summary>Сбросить кэш (например, после синхронизации моделей).</summary>
+    public void Invalidate()
+    {
+        _cache = null;
+        _cacheAt = DateTime.MinValue;
+    }
+
+    /// <summary>
+    /// Опрашивает сервер и сохраняет найденные модели в базу.
+    /// Возвращает число моделей, которые вернул сервер.
+    /// </summary>
+    public async Task<int> SyncFromServerAsync(CancellationToken ct = default)
+    {
+        try
+        {
+            var ids = await _llama.ListModelsAsync(null, null, ct);
+            if (ids.Count == 0) return 0;
+
+            // группируем шарды одной модели (-00001-of-00002, ...) в одну запись
+            var found = new List<ServerModel>(ids.Count);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var id in ids)
+            {
+                // пропускаем mmproj — это не отдельная модель, а проектор зрения
+                if (IsProjector(id)) continue;
+                if (!seen.Add(StripShardSuffix(id))) continue;
+
+                found.Add(new ServerModel
+                {
+                    ModelId = id,
+                    Name = ShortName(id),
+                    BaseUrl = _settings.Llama.BaseUrl,
+                });
+            }
+
+            await _store.SyncServerModelsAsync(found, ct);
+            Invalidate();
+            _lastSync = DateTime.UtcNow;
+            return ids.Count;
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"⚠️ Синхронизация моделей: {ex.Message}");
+            return 0;
+        }
+    }
+
+    private static bool IsProjector(string id) =>
+        id.Contains("mmproj", StringComparison.OrdinalIgnoreCase) ||
+        id.Contains("projector", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Убирает «-00002-of-00002» из имени шарда.</summary>
+    public static string StripShardSuffix(string id)
+    {
+        var marker = id.LastIndexOf("-of-", StringComparison.OrdinalIgnoreCase);
+        if (marker <= 0) return id;
+        var head = id[..marker];
+        var lastDash = head.LastIndexOf('-');
+        if (lastDash <= 0) return id;
+        return head[(lastDash + 1)..].All(char.IsDigit) ? head[..lastDash] : id;
     }
 
     private async Task<List<ModelOption>> BuildAsync(CancellationToken ct)
@@ -82,24 +147,31 @@ public sealed class ModelCatalog(AppSettings settings, LlamaClient llama)
 
         if (_settings.Models.AutoFromServer)
         {
-            foreach (var id in await _llama.ListModelsAsync(null, null, ct))
+            // ленивая синхронизация: не чаще раза в минуту (фоновый сервис делает это сам)
+            if (DateTime.UtcNow - _lastSync > TimeSpan.FromMinutes(1))
+                await SyncFromServerAsync(ct);
+
+            foreach (var sm in await _store.ListServerModelsAsync(onlyEnabled: true, ct))
             {
-                if (result.Any(r => string.Equals(r.Model, id, StringComparison.Ordinal))) continue;
-                if (result.Any(r => string.Equals(r.Name, id, StringComparison.Ordinal))) continue;
+                if (result.Any(r => SameModel(r.Model, r.BaseUrl, sm.ModelId, sm.BaseUrl))) continue;
                 result.Add(new ModelOption(
-                    Key: KeyFor(id),
-                    Name: ShortName(id),
-                    Description: "",
-                    BaseUrl: defaultUrl,
+                    Key: KeyFor(sm.ModelId),
+                    Name: string.IsNullOrWhiteSpace(sm.Name) ? ShortName(sm.ModelId) : sm.Name,
+                    Description: sm.Description,
+                    BaseUrl: string.IsNullOrWhiteSpace(sm.BaseUrl) ? defaultUrl : sm.BaseUrl,
                     ApiKey: "",
-                    Model: id,
-                    PriceStars: 0,
+                    Model: sm.ModelId,
+                    PriceStars: Math.Max(0, sm.PriceStars),
                     FromServer: true));
             }
         }
 
         return result;
     }
+
+    private static bool SameModel(string aModel, string aUrl, string bModel, string bUrl) =>
+        string.Equals((aModel ?? "").Trim(), (bModel ?? "").Trim(), StringComparison.Ordinal) &&
+        string.Equals((aUrl ?? "").TrimEnd('/'), (bUrl ?? "").TrimEnd('/'), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>Короткий стабильный ключ для модели, которую вернул сервер.</summary>
     public static string KeyFor(string serverModelId)
@@ -115,7 +187,8 @@ public sealed class ModelCatalog(AppSettings settings, LlamaClient llama)
         var slash = name.LastIndexOf('/');
         if (slash >= 0) name = name[(slash + 1)..];
         if (name.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase)) name = name[..^5];
-        if (name.EndsWith("-00001-of-00002", StringComparison.OrdinalIgnoreCase)) name = name[..^16];
+        var shard = StripShardSuffix(name);
+        if (!string.Equals(shard, name, StringComparison.Ordinal)) name = shard;
         return name.Length > 52 ? name[..52] + "…" : name;
     }
 

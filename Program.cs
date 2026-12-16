@@ -10,7 +10,7 @@ namespace AITelegramBot;
 
 public static class Program
 {
-    public const string Version = "1.2.4";
+    public const string Version = "1.3.0";
 
     // Telegram-токен: <цифры>:<35+ символов>
     private static readonly Regex TokenRegex = new(@"^\d{6,}:[A-Za-z0-9_-]{30,}$", RegexOptions.Compiled);
@@ -96,12 +96,14 @@ public static class Program
         var crypto = new EncryptionService(settings.Storage.KeyPath);
         var store = new ChatStore(settings.Storage, crypto);
         var llama = new LlamaClient(settings.Llama);
-        var catalog = new ModelCatalog(settings, llama);
+        var catalog = new ModelCatalog(settings, llama, store);
         var admin = new AdminService(settings.Admin, settings.Llama, llama);
 
         var botClient = new TelegramBotClient(settings.Bot.Token);
         var media = new MediaService(botClient);
-        var router = new UpdateRouter(botClient, llama, store, media, catalog, admin, settings);
+        var channels = new ChannelService(botClient, store, llama, settings);
+        var sandbox = new SandboxService(botClient, store, llama, settings);
+        var router = new UpdateRouter(botClient, llama, store, media, catalog, admin, channels, sandbox, settings);
 
         // уточняем, поддерживает ли загруженная модель картинки
         var vision = await llama.SupportsImagesAsync();
@@ -126,10 +128,12 @@ public static class Program
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
-        // рекламный API и фоновый «болтун» в группах
+        // рекламный API и фоновые сервисы
         var ads = new AdsServer(settings.Ads, botClient, store);
         ads.Start(cts.Token);
         _ = new RandomChatterService(botClient, store, llama, settings).RunAsync(cts.Token);
+        _ = new ModelSyncService(catalog, settings).RunAsync(cts.Token);
+        _ = channels.RunAsync(cts.Token);
 
         var receiverOptions = new ReceiverOptions
         {

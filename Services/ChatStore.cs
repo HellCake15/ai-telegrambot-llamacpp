@@ -115,6 +115,56 @@ public sealed partial class ChatStore
                     source   TEXT,
                     stars    INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS server_models (
+                    model_id    TEXT    PRIMARY KEY,
+                    name        TEXT    NOT NULL DEFAULT '',
+                    base_url    TEXT    NOT NULL,
+                    price_stars INTEGER NOT NULL DEFAULT 0,
+                    enabled     INTEGER NOT NULL DEFAULT 1,
+                    manual      INTEGER NOT NULL DEFAULT 0,
+                    description TEXT    NOT NULL DEFAULT '',
+                    last_seen   TEXT,
+                    created_at  TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS channels (
+                    chat_id    INTEGER PRIMARY KEY,
+                    title      TEXT,
+                    added_by   INTEGER,
+                    autopost   INTEGER NOT NULL DEFAULT 0,
+                    memes      INTEGER NOT NULL DEFAULT 1,
+                    texts      INTEGER NOT NULL DEFAULT 1,
+                    last_post  TEXT,
+                    post_count INTEGER NOT NULL DEFAULT 0,
+                    post_day   TEXT,
+                    added_at   TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS channel_editors (
+                    user_id  INTEGER PRIMARY KEY,
+                    added_by INTEGER,
+                    added_at TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS memes (
+                    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file     TEXT    NOT NULL,
+                    kind     TEXT    NOT NULL DEFAULT 'photo',
+                    caption  TEXT,
+                    added_by INTEGER,
+                    added_at TEXT    NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS kv_settings (
+                    key   TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS code_projects (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chat_id    INTEGER NOT NULL,
+                    name       TEXT    NOT NULL,
+                    path       TEXT    NOT NULL,
+                    kind       TEXT,
+                    created_at TEXT    NOT NULL,
+                    updated_at TEXT    NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_code_projects_chat ON code_projects(chat_id);
                 """;
             cmd.ExecuteNonQuery();
         }

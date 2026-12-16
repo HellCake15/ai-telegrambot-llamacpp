@@ -24,6 +24,8 @@ public sealed class UpdateRouter
     private readonly ModelCatalog _catalog;
     private readonly AdminService _admin;
     private readonly AppSettings _settings;
+    private readonly ChannelService _channels;
+    private readonly SandboxService _sandbox;
 
     // один запрос к модели одновременно на чат (чтобы контекст не путался)
     private readonly ConcurrentDictionary<long, SemaphoreSlim> _chatLocks = new();
@@ -35,6 +37,12 @@ public sealed class UpdateRouter
     private readonly ConcurrentDictionary<long, byte> _pendingPrompt = new();
     // chatId -> ждём текст рекламы
     private readonly ConcurrentDictionary<long, byte> _pendingAd = new();
+    // chatId -> ввод для настроек канала (prompt/topic/caption/editor)
+    private readonly ConcurrentDictionary<long, (string Kind, string? Arg)> _pendingChannelInput = new();
+    // chatId -> ввод для админки (price/desc/add model)
+    private readonly ConcurrentDictionary<long, (string Kind, string? Arg)> _pendingAdminInput = new();
+    // chatId -> ввод для бетa-песочницы: id проекта и действие (create/edit)
+    private readonly ConcurrentDictionary<long, (long ProjectId, string Kind)> _pendingCode = new();
 
     private long _botId;
     private string _botUsername = "";
@@ -44,7 +52,8 @@ public sealed class UpdateRouter
     private const long TelegramGetFileLimit = 19_500_000;
 
     public UpdateRouter(ITelegramBotClient bot, LlamaClient llama, ChatStore store,
-                        MediaService media, ModelCatalog catalog, AdminService admin, AppSettings settings)
+                        MediaService media, ModelCatalog catalog, AdminService admin,
+                        ChannelService channels, SandboxService sandbox, AppSettings settings)
     {
         _bot = bot;
         _llama = llama;
@@ -52,6 +61,8 @@ public sealed class UpdateRouter
         _media = media;
         _catalog = catalog;
         _admin = admin;
+        _channels = channels;
+        _sandbox = sandbox;
         _settings = settings;
     }
 
@@ -80,10 +91,21 @@ public sealed class UpdateRouter
         IsConfigWhitelisted(userId) || await _store.IsPurchasedWhitelistedAsync(userId, ct);
 
     private InlineKeyboardMarkup Menu(long userId) =>
-        BotMenu.MainMenu(IsAdmin(userId), _catalog.Enabled);
+        BotMenu.MainMenu(IsAdmin(userId), _catalog.Enabled, _settings.Channel.Enabled,
+            _settings.Sandbox.Enabled);
 
     private static bool IsGroup(Chat chat) =>
         chat.Type is ChatType.Group or ChatType.Supergroup;
+
+    /// <summary>Админ или отдельная роль редактора канала.</summary>
+    private async Task<bool> CanManageChannelsAsync(long userId, CancellationToken ct)
+    {
+        if (!_settings.Channel.Enabled) return false;
+        if (IsAdmin(userId)) return true;
+        if (!await _store.IsChannelEditorAsync(userId, ct)) return false;
+        if (_settings.Channel.RequireSubscription && !await HasAccessAsync(userId, ct)) return false;
+        return true;
+    }
 
     // ─────────────────────────── доступ ───────────────────────────
 
@@ -213,6 +235,56 @@ public sealed class UpdateRouter
             return;
         }
 
+        // режим "ожидается ввод для канала" (роль, тема, подпись, редактор)
+        if (_pendingChannelInput.TryRemove(chatId, out var channelInput))
+        {
+            await HandleChannelInputAsync(chatId, userId, channelInput.Kind, text, ct);
+            return;
+        }
+
+        // режим "ожидается ввод для админки" (цена, ручная модель)
+        if (_pendingAdminInput.TryRemove(chatId, out var adminInput))
+        {
+            await HandleAdminInputAsync(chatId, userId, adminInput.Kind, adminInput.Arg, text, ct);
+            return;
+        }
+
+        // режим "ожидается описание задачи для песочницы"
+        if (_pendingCode.TryRemove(chatId, out var codeInput))
+        {
+            await HandleCodeInputAsync(chatId, userId, codeInput.ProjectId, codeInput.Kind, text, ct);
+            return;
+        }
+
+        // архив с проектом (бета): распаковать в песочницу
+        if (_settings.Sandbox.Enabled && msg.Document is { } archiveDoc
+            && SandboxService.IsArchive(archiveDoc.FileName))
+        {
+            if (!await CanUseSandboxAsync(userId, ct))
+            {
+                await _bot.SendMessage(chatId, "🚫 Песочница кода доступна только по доступу к боту.",
+                    cancellationToken: ct);
+                return;
+            }
+            await ImportArchiveAsync(chatId, archiveDoc, ct);
+            return;
+        }
+
+        // фото/GIF/видео с подписью #мем — в коллекцию мемов канала
+        var memeMedia = msg.Photo is { Length: > 0 } || msg.Animation is not null
+                        || msg.Video is not null || msg.Document is not null;
+        if (_settings.Channel.Enabled && HasMemeTag(text) && memeMedia)
+        {
+            if (await CanManageChannelsAsync(userId, ct))
+            {
+                await SaveMemeAsync(msg, text, userId, ct);
+                return;
+            }
+            await _bot.SendMessage(chatId, "🚫 Добавлять мемы может только редактор канала.",
+                cancellationToken: ct);
+            return;
+        }
+
         // есть ли медиа и поддерживается ли оно моделью
         var hasMedia = msg.Photo is { Length: > 0 } || msg.Video is not null || msg.VideoNote is not null
                     || msg.Voice is not null || msg.Sticker is not null || msg.Animation is not null;
@@ -229,6 +301,9 @@ public sealed class UpdateRouter
             case "/start":
                 _pendingAd.TryRemove(chatId, out _);
                 _pendingPrompt.TryRemove(chatId, out _);
+                _pendingChannelInput.TryRemove(chatId, out _);
+                _pendingAdminInput.TryRemove(chatId, out _);
+                _pendingCode.TryRemove(chatId, out _);
                 await SendWelcomeAsync(chatId, userId, ct);
                 return;
             case "/help":
@@ -241,7 +316,19 @@ public sealed class UpdateRouter
                     replyMarkup: Menu(userId), cancellationToken: ct);
                 return;
             case "/buy":
+                if (!_settings.Access.ShowMenu)
+                {
+                    await _bot.SendMessage(chatId, "🎟 Продажа доступа сейчас отключена.",
+                        replyMarkup: Menu(userId), cancellationToken: ct);
+                    return;
+                }
                 await ShowAccessAsync(chatId, userId, ct);
+                return;
+            case "/channel":
+                await ShowChannelsAsync(chatId, userId, ct);
+                return;
+            case "/code":
+                await ShowCodeAsync(chatId, userId, ct);
                 return;
             case "/admin":
                 if (!IsAdmin(userId))
@@ -292,14 +379,28 @@ public sealed class UpdateRouter
     private async Task SendWelcomeAsync(long chatId, long userId, CancellationToken ct)
     {
         var hasAccess = await HasAccessAsync(userId, ct);
+        var channelEditor = await CanManageChannelsAsync(userId, ct);
 
         // не из белого списка и доступ не продаётся — меню не показываем вообще
-        if (!hasAccess && !_settings.Access.IsPaid)
+        if (!hasAccess && !_settings.Access.IsPaid && !channelEditor)
         {
             if (_settings.Bot.DenyReplyEnabled)
                 await _bot.SendMessage(chatId,
                     "🚫 <b>Доступ запрещён</b>\n\nЭтот бот закрыт: твоего Telegram ID нет в белом списке.",
                     parseMode: ParseMode.Html, cancellationToken: ct);
+            return;
+        }
+
+        // редактор канала без общего доступа: показываем только управление каналом
+        if (!hasAccess && channelEditor)
+        {
+            await _bot.SendMessage(chatId,
+                "📣 <b>Редактор канала</b>\n\nУ тебя есть отдельная роль для управления каналом.\n" +
+                "Нажми кнопку ниже — там каналы, автопост, мемы и настройки.",
+                parseMode: ParseMode.Html,
+                replyMarkup: new InlineKeyboardMarkup(
+                    [[InlineKeyboardButton.WithCallbackData("📣 Канал", "menu:channels")]]),
+                cancellationToken: ct);
             return;
         }
 
@@ -521,7 +622,23 @@ public sealed class UpdateRouter
                 return;
             case "/buy":
                 await _bot.SendMessage(chatId,
-                    "⭐ Оформить доступ можно в личке со мной: открой диалог и напиши /buy.", cancellationToken: ct);
+                    _settings.Access.ShowMenu
+                        ? "⭐ Оформить доступ можно в личке со мной: открой диалог и напиши /buy."
+                        : "🎟 Продажа доступа сейчас отключена.",
+                    cancellationToken: ct);
+                return;
+            case "/channel":
+                if (!await CanManageChannelsAsync(userId, ct))
+                {
+                    await _bot.SendMessage(chatId, "🚫 У тебя нет роли редактора канала.", cancellationToken: ct);
+                    return;
+                }
+                await _bot.SendMessage(chatId,
+                    "📣 Управление каналом — в личке со мной: напиши /channel.", cancellationToken: ct);
+                return;
+            case "/code":
+                await _bot.SendMessage(chatId,
+                    "🧑‍💻 Проекты и песочница — в личке со мной: напиши /code.", cancellationToken: ct);
                 return;
             case "/admin":
                 if (!IsAdmin(userId))
@@ -562,6 +679,12 @@ public sealed class UpdateRouter
 
     private async Task HandleMyChatMemberAsync(ChatMemberUpdated mcm, CancellationToken ct)
     {
+        if (mcm.Chat.Type == ChatType.Channel)
+        {
+            await HandleChannelMembershipAsync(mcm, ct);
+            return;
+        }
+
         if (mcm.Chat.Type is not (ChatType.Group or ChatType.Supergroup)) return;
 
         var added = mcm.NewChatMember.Status is ChatMemberStatus.Member or ChatMemberStatus.Administrator;
@@ -598,6 +721,74 @@ public sealed class UpdateRouter
             cancellationToken: ct);
     }
 
+    private async Task HandleChannelMembershipAsync(ChatMemberUpdated mcm, CancellationToken ct)
+    {
+        var chatId = mcm.Chat.Id;
+        var title = mcm.Chat.Title ?? "канал";
+        var adder = mcm.From.Id;
+
+        var isAdminNow = mcm.NewChatMember.Status is ChatMemberStatus.Administrator;
+        var wasAdmin = mcm.OldChatMember.Status is ChatMemberStatus.Administrator;
+
+        if (mcm.NewChatMember.Status is ChatMemberStatus.Left or ChatMemberStatus.Kicked)
+        {
+            await _store.DeleteChannelAsync(chatId, ct);
+            Console.WriteLine($"📣 Бот удалён из канала {chatId}");
+            return;
+        }
+
+        if (!isAdminNow || wasAdmin) return;
+
+        // отдельная роль: добавить бота в канал может админ или редактор канала
+        if (!await CanManageChannelsAsync(adder, ct))
+        {
+            try
+            {
+                await _bot.SendMessage(chatId,
+                    "🚫 Меня добавил пользователь без роли редактора канала. " +
+                    "Публикации не включены — меня нужно добавить с правами администратора через владельца бота.",
+                    cancellationToken: ct);
+                await _bot.LeaveChat(chatId, cancellationToken: ct);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"📣 канал {chatId}: отказ не удался: {ex.Message}");
+            }
+            return;
+        }
+
+        await _store.UpsertChannelAsync(chatId, title, adder, ct);
+        var channel = await _store.GetChannelAsync(chatId, ct);
+        if (channel is not null && _settings.Channel.AutoPost && !channel.AutoPost)
+            await _store.SetChannelOptionsAsync(chatId, autoPost: true, memes: null, texts: null, ct);
+
+        try
+        {
+            await _bot.SendMessage(chatId,
+                "✅ Канал подключён.\n\n" +
+                "Я умею публиковать сюда тексты и мемы. Настроить автопост и коллекцию мемов " +
+                "можно в личке со мной — команда /channel.",
+                cancellationToken: ct);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"📣 канал {chatId}: приветствие не отправлено: {ex.Message}");
+        }
+
+        try
+        {
+            var mention = mcm.Chat.Username is { Length: > 0 } un ? $"@{un}" : title;
+            await _bot.SendMessage(adder,
+                $"📣 Канал <b>{Html(mention)}</b> подключён.\n" +
+                "Открой /channel, чтобы настроить автопост, роль и мемы.",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+        }
+        catch
+        {
+            // пользователь ещё не открывал личку с ботом — не страшно
+        }
+    }
+
     // ─────────────────────────── callback-кнопки ───────────────────────────
 
     private async Task HandleCallbackAsync(CallbackQuery cq, CancellationToken ct)
@@ -614,6 +805,13 @@ public sealed class UpdateRouter
         {
             await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
             await HandleBuyAsync(chatId, userId, data[4..], ct);
+            return;
+        }
+
+        // канал — отдельная роль, общий доступ к боту не нужен
+        if (data == "menu:channels" || data.StartsWith("ch:", StringComparison.Ordinal))
+        {
+            await HandleChannelCallbackAsync(cq, chatId, userId, group, data, ct);
             return;
         }
 
@@ -651,6 +849,24 @@ public sealed class UpdateRouter
                 return;
             }
             await HandleAdminCallbackAsync(cq, chatId, userId, data, ct);
+            return;
+        }
+
+        if (data.StartsWith("sm:", StringComparison.Ordinal))
+        {
+            if (!IsAdmin(userId))
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, "🚫 Только для администратора",
+                    showAlert: true, cancellationToken: ct);
+                return;
+            }
+            await HandleServerModelsCallbackAsync(cq, chatId, data, ct);
+            return;
+        }
+
+        if (data.StartsWith("code:", StringComparison.Ordinal) || data == "menu:code")
+        {
+            await HandleCodeCallbackAsync(cq, chatId, userId, group, data, ct);
             return;
         }
 
@@ -694,6 +910,12 @@ public sealed class UpdateRouter
                 break;
 
             case "menu:access":
+                if (!_settings.Access.ShowMenu)
+                {
+                    await _bot.AnswerCallbackQuery(cq.Id, "🎟 Продажа доступа отключена",
+                        showAlert: true, cancellationToken: ct);
+                    return;
+                }
                 await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
                 await ShowAccessAsync(chatId, userId, ct);
                 break;
@@ -975,7 +1197,8 @@ public sealed class UpdateRouter
             text += $"🔁 Рандом: {(random ? "включён" : "выключен")}\n";
 
         await _bot.SendMessage(chatId, text, parseMode: ParseMode.Html,
-            replyMarkup: BotMenu.SettingsMenu(group, random), cancellationToken: ct);
+            replyMarkup: BotMenu.SettingsMenu(group, random, _settings.Access.ShowMenu),
+            cancellationToken: ct);
     }
 
     private async Task ToggleRandomAsync(long chatId, long userId, bool group, CallbackQuery cq,
@@ -1252,6 +1475,13 @@ public sealed class UpdateRouter
             return;
         }
 
+        if (data == "admin:models")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+            return;
+        }
+
         if (data is "admin:power:reboot" or "admin:power:shutdown")
         {
             var reboot = data.EndsWith("reboot", StringComparison.Ordinal);
@@ -1328,6 +1558,830 @@ public sealed class UpdateRouter
         await _bot.SendMessage(chatId,
             $"📣 Отправлено: {sent} из {groups.Count}" + (failed > 0 ? $", ошибок: {failed}" : ""),
             replyMarkup: BotMenu.AdminMenu(), cancellationToken: ct);
+    }
+
+    // ─────────────────────────── канал: настройка ───────────────────────────
+
+    private async Task ShowChannelsAsync(long chatId, long userId, CancellationToken ct)
+    {
+        if (!_settings.Channel.Enabled)
+        {
+            await _bot.SendMessage(chatId,
+                "📣 Публикации в канал выключены в конфиге (Channel.Enabled = false).",
+                replyMarkup: Menu(userId), cancellationToken: ct);
+            return;
+        }
+        if (chatId < 0)
+        {
+            await _bot.SendMessage(chatId,
+                "📣 Настройка канала — только в личном чате со мной. Напиши /channel.", cancellationToken: ct);
+            return;
+        }
+        if (!await CanManageChannelsAsync(userId, ct))
+        {
+            await _bot.SendMessage(chatId,
+                "🚫 Управлять каналом может только админ или отдельная роль редактора канала.",
+                replyMarkup: Menu(userId), cancellationToken: ct);
+            return;
+        }
+
+        var channels = await _store.ListChannelsAsync(ct);
+        var prompt = await _store.GetSettingAsync("channel.prompt", ct);
+        if (string.IsNullOrWhiteSpace(prompt)) prompt = _settings.Channel.Prompt;
+        var topic = await _store.GetSettingAsync("channel.topic", ct);
+        var memeCount = await _store.CountMemesAsync(ct);
+
+        var text = "📣 <b>Канал</b>\n\n";
+        if (channels.Count == 0)
+        {
+            text += "Пока ни одного канала. Добавь меня в канал <b>администратором</b> — " +
+                    "я подключусь автоматически.\n";
+        }
+        else
+        {
+            text += $"Каналов: <b>{channels.Count}</b>\n" +
+                    $"Автопост: {(_settings.Channel.AutoPost ? "вкл" : "выкл")}, " +
+                    $"интервал {_settings.Channel.MinMinutes}–{_settings.Channel.MaxMinutes} мин, " +
+                    $"до {_settings.Channel.MaxPerDay} постов в день\n" +
+                    $"Мемов в коллекции: <b>{memeCount}</b>\n";
+        }
+        text += $"\n🎭 Роль: <i>{Html(Truncate(prompt!, 180))}</i>\n";
+        if (!string.IsNullOrWhiteSpace(topic))
+            text += $"💡 Тема: <i>{Html(Truncate(topic, 120))}</i>\n";
+        text += "\nВыбери канал, чтобы настроить публикации:";
+
+        await _bot.SendMessage(chatId, text, parseMode: ParseMode.Html,
+            replyMarkup: BotMenu.ChannelsList(channels), cancellationToken: ct);
+    }
+
+    private async Task HandleChannelCallbackAsync(CallbackQuery cq, long chatId, long userId,
+        bool group, string data, CancellationToken ct)
+    {
+        if (group)
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "📣 Только в личном чате", showAlert: true,
+                cancellationToken: ct);
+            return;
+        }
+
+        if (!await CanManageChannelsAsync(userId, ct))
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "🚫 Нет роли редактора канала", showAlert: true,
+                cancellationToken: ct);
+            return;
+        }
+
+        if (data == "menu:channels")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await ShowChannelsAsync(chatId, userId, ct);
+            return;
+        }
+
+        if (data == "ch:how")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await _bot.SendMessage(chatId,
+                "📣 <b>Как подключить канал</b>\n\n" +
+                "1. Открой свой канал → «Администраторы» → добавь этого бота.\n" +
+                "2. Дай ему право публиковать сообщения.\n" +
+                "3. Я сам пришлю в канал приветствие, а сюда — уведомление.\n\n" +
+                "После этого в /channel появятся настройки: автопост, тексты, мемы, роль.",
+                parseMode: ParseMode.Html,
+                replyMarkup: BotMenu.ChannelsList(await _store.ListChannelsAsync(ct)),
+                cancellationToken: ct);
+            return;
+        }
+
+        if (data == "ch:howmeme")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await _bot.SendMessage(chatId,
+                "😂 <b>Как добавить мем</b>\n\n" +
+                "Пришли фото, GIF или видео с подписью <code>#мем</code> (или <code>#meme</code>).\n" +
+                "Я сохраню файл в коллекцию. Подпись после тега станет подписью мема.\n\n" +
+                "Мемы можно удалить в списке «😂 Мемы».",
+                parseMode: ParseMode.Html,
+                replyMarkup: BotMenu.ChannelMemes(await _store.ListMemesAsync(ct)),
+                cancellationToken: ct);
+            return;
+        }
+
+        if (data == "ch:memes" || data.StartsWith("ch:mdel:", StringComparison.Ordinal))
+        {
+            if (data.StartsWith("ch:mdel:", StringComparison.Ordinal) &&
+                long.TryParse(data[8..], out var memeId))
+            {
+                var meme = await _store.GetMemeAsync(memeId, ct);
+                await _store.DeleteMemeAsync(memeId, ct);
+                if (meme is not null)
+                {
+                    try { System.IO.File.Delete(ChannelService.ResolvePath(meme.File) ?? meme.File); }
+                    catch { /* файл мог быть удалён */ }
+                }
+                await _bot.AnswerCallbackQuery(cq.Id, "Мем удалён", cancellationToken: ct);
+            }
+            else
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            }
+            var memes = await _store.ListMemesAsync(ct);
+            await _bot.SendMessage(chatId,
+                memes.Count == 0
+                    ? "😂 Коллекция пуста. Пришли фото или GIF с подписью <code>#мем</code>."
+                    : $"😂 <b>Мемы</b> — {memes.Count} шт.\nНажми, чтобы удалить.",
+                parseMode: ParseMode.Html, replyMarkup: BotMenu.ChannelMemes(memes), cancellationToken: ct);
+            return;
+        }
+
+        if (data == "ch:editors" || data.StartsWith("ch:edadd", StringComparison.Ordinal) ||
+            data.StartsWith("ch:eddel:", StringComparison.Ordinal))
+        {
+            if (data == "ch:edadd")
+            {
+                _pendingChannelInput[chatId] = ("editor", null);
+                await _bot.AnswerCallbackQuery(cq.Id, "Пришли Telegram ID нового редактора", showAlert: true,
+                    cancellationToken: ct);
+                return;
+            }
+            if (data.StartsWith("ch:eddel:", StringComparison.Ordinal) &&
+                long.TryParse(data[9..], out var editorId))
+            {
+                await _store.RemoveChannelEditorAsync(editorId, ct);
+                await _bot.AnswerCallbackQuery(cq.Id, "Редактор удалён", cancellationToken: ct);
+            }
+            else
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            }
+            var editors = await _store.ListChannelEditorsAsync(ct);
+            await _bot.SendMessage(chatId,
+                "👥 <b>Редакторы канала</b>\n\n" +
+                "Эти пользователи могут управлять каналом и публиковать посты, " +
+                "даже если у них нет общего доступа к боту.\n" +
+                "Администратор бота может всегда.\n\n" +
+                "Нажми на ID, чтобы снять роль.",
+                parseMode: ParseMode.Html, replyMarkup: BotMenu.ChannelEditors(editors),
+                cancellationToken: ct);
+            return;
+        }
+
+        if (data.StartsWith("ch:set:", StringComparison.Ordinal))
+        {
+            var kind = data[7..];
+            if (kind is not ("prompt" or "topic" or "caption"))
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+                return;
+            }
+            _pendingChannelInput[chatId] = (kind, null);
+            var hint = kind switch
+            {
+                "prompt" => "Пришли текст системной роли для постов (или «-», чтобы сбросить).",
+                "topic" => "Пришли тему канала (или «-», чтобы убрать).",
+                _ => "Пришли подпись к мемам (или «-», чтобы убрать).",
+            };
+            await _bot.AnswerCallbackQuery(cq.Id, "Жду текст", showAlert: true, cancellationToken: ct);
+            await _bot.SendMessage(chatId, $"✍️ {hint}\n\nОтмена: /start", cancellationToken: ct);
+            return;
+        }
+
+        if (data.StartsWith("ch:del:", StringComparison.Ordinal))
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            if (long.TryParse(data[7..], out var delId))
+            {
+                await _store.DeleteChannelAsync(delId, ct);
+                await _bot.SendMessage(chatId, "🗑 Канал отключён от публикаций.", cancellationToken: ct);
+            }
+            await ShowChannelsAsync(chatId, userId, ct);
+            return;
+        }
+
+        if (data.StartsWith("ch:now", StringComparison.Ordinal) &&
+            data.Split(':') is [_, _, var idText] && long.TryParse(idText, out var nowId))
+        {
+            bool? meme = data.StartsWith("ch:nowm:", StringComparison.Ordinal) ? true
+                : data.StartsWith("ch:nowt:", StringComparison.Ordinal) ? false
+                : null;
+            await _bot.AnswerCallbackQuery(cq.Id, "Публикую…", cancellationToken: ct);
+            try
+            {
+                var sent = await _channels.PostAsync(nowId, meme, ct);
+                await _bot.SendMessage(chatId,
+                    sent ? "✅ Пост опубликован." : "⚠️ Не удалось: нет мемов/текстов или превышен лимит.",
+                    cancellationToken: ct);
+            }
+            catch (Exception ex)
+            {
+                await _bot.SendMessage(chatId, $"⚠️ Ошибка публикации: {ex.Message}", cancellationToken: ct);
+            }
+            var ch = await _store.GetChannelAsync(nowId, ct);
+            if (ch is not null)
+                await _bot.SendMessage(chatId, ChannelPanelText(ch), parseMode: ParseMode.Html,
+                    replyMarkup: BotMenu.ChannelPanel(ch), cancellationToken: ct);
+            return;
+        }
+
+        if (data.StartsWith("ch:t:", StringComparison.Ordinal))
+        {
+            var parts = data.Split(':');
+            if (parts.Length == 4 && long.TryParse(parts[3], out var toggleId))
+            {
+                var ch = await _store.GetChannelAsync(toggleId, ct);
+                if (ch is null)
+                {
+                    await _bot.AnswerCallbackQuery(cq.Id, "Канал не найден", showAlert: true,
+                        cancellationToken: ct);
+                    return;
+                }
+                switch (parts[2])
+                {
+                    case "a": await _store.SetChannelOptionsAsync(toggleId, !ch.AutoPost, null, null, ct); break;
+                    case "m": await _store.SetChannelOptionsAsync(toggleId, null, !ch.Memes, null, ct); break;
+                    case "t": await _store.SetChannelOptionsAsync(toggleId, null, null, !ch.Texts, ct); break;
+                }
+                await _bot.AnswerCallbackQuery(cq.Id, "Сохранено", cancellationToken: ct);
+                var updated = await _store.GetChannelAsync(toggleId, ct);
+                if (updated is not null)
+                    await _bot.SendMessage(chatId, ChannelPanelText(updated), parseMode: ParseMode.Html,
+                        replyMarkup: BotMenu.ChannelPanel(updated), cancellationToken: ct);
+            }
+            else
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            }
+            return;
+        }
+
+        if (data.StartsWith("ch:panel:", StringComparison.Ordinal) &&
+            long.TryParse(data[9..], out var panelId))
+        {
+            var ch = await _store.GetChannelAsync(panelId, ct);
+            if (ch is null)
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, "Канал не найден", showAlert: true,
+                    cancellationToken: ct);
+                return;
+            }
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await _bot.SendMessage(chatId, ChannelPanelText(ch), parseMode: ParseMode.Html,
+                replyMarkup: BotMenu.ChannelPanel(ch), cancellationToken: ct);
+            return;
+        }
+
+        await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+    }
+
+    private static string ChannelPanelText(ChannelInfo ch)
+    {
+        var last = ch.LastPost is { } lp ? lp.ToLocalTime().ToString("dd.MM HH:mm") : "ещё не было";
+        return $"📣 <b>{Html(ch.Title)}</b>\n\n" +
+               $"🤖 Автопост: {(ch.AutoPost ? "включён" : "выключен")}\n" +
+               $"🖼 Мемы: {(ch.Memes ? "да" : "нет")} · 📝 Тексты: {(ch.Texts ? "да" : "нет")}\n" +
+               $"🕒 Последний пост: {last}\n" +
+               $"📊 Постов сегодня: {ch.PostCount}\n\n" +
+               "Настройки публикаций:";
+    }
+
+    private async Task HandleChannelInputAsync(long chatId, long userId, string kind, string text,
+        CancellationToken ct)
+    {
+        if (!await CanManageChannelsAsync(userId, ct)) return;
+
+        if (kind == "editor")
+        {
+            if (!long.TryParse(text.Trim(), out var editorId) || editorId == 0)
+            {
+                await _bot.SendMessage(chatId, "⚠️ Нужен числовой Telegram ID. Попробуй ещё раз.",
+                    cancellationToken: ct);
+                return;
+            }
+            await _store.AddChannelEditorAsync(editorId, userId, ct);
+            await _bot.SendMessage(chatId,
+                $"✅ Пользователь <code>{editorId}</code> теперь редактор канала.",
+                parseMode: ParseMode.Html,
+                replyMarkup: BotMenu.ChannelEditors(await _store.ListChannelEditorsAsync(ct)),
+                cancellationToken: ct);
+            return;
+        }
+
+        var key = $"channel.{kind}";
+        var value = text.Trim();
+        await _store.SetSettingAsync(key, value is "-" or "" ? null : value, ct);
+        var label = kind switch
+        {
+            "prompt" => "Роль канала",
+            "topic" => "Тема канала",
+            _ => "Подпись к мемам",
+        };
+        await _bot.SendMessage(chatId,
+            value is "-" or "" ? $"♻️ {label} сброшена." : $"✅ {label} сохранена.",
+            replyMarkup: Menu(userId), cancellationToken: ct);
+    }
+
+    private static bool HasMemeTag(string text) =>
+        text.Contains("#мем", StringComparison.OrdinalIgnoreCase) ||
+        text.Contains("#meme", StringComparison.OrdinalIgnoreCase);
+
+    private async Task SaveMemeAsync(Message msg, string text, long userId, CancellationToken ct)
+    {
+        string? fileId = null;
+        string ext = ".jpg";
+        string kind = "photo";
+
+        if (msg.Photo is { Length: > 0 })
+        {
+            fileId = msg.Photo.MaxBy(p => p.Width * p.Height)!.FileId;
+        }
+        else if (msg.Animation is { } animation)
+        {
+            fileId = animation.FileId;
+            ext = ".mp4";
+            kind = "animation";
+        }
+        else if (msg.Video is { } video)
+        {
+            fileId = video.FileId;
+            ext = ".mp4";
+            kind = "video";
+        }
+        else if (msg.Document is { } document)
+        {
+            fileId = document.FileId;
+            ext = Path.GetExtension(document.FileName ?? "");
+            if (string.IsNullOrEmpty(ext)) ext = ".bin";
+            kind = "document";
+        }
+
+        if (fileId is null)
+        {
+            await _bot.SendMessage(msg.Chat.Id,
+                "😂 Пришли фото, GIF или видео с подписью <code>#мем</code>.",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+            return;
+        }
+
+        // убираем сам тег из подписи
+        var caption = text.Replace("#мем", "", StringComparison.OrdinalIgnoreCase)
+                          .Replace("#meme", "", StringComparison.OrdinalIgnoreCase)
+                          .Trim();
+        if (caption.Length == 0) caption = null;
+
+        try
+        {
+            var dir = ChannelService.EnsureMemesDir(_settings.Channel.MemesDir);
+            var tmp = await _media.DownloadAsync(fileId, ext, ct);
+            var name = $"meme_{DateTime.UtcNow:yyyyMMdd_HHmmss}_{Guid.NewGuid():N}{ext}";
+            var dest = Path.Combine(dir, name);
+            System.IO.File.Move(tmp, dest, overwrite: true);
+
+            await _store.AddMemeAsync(dest, kind, caption, userId, ct);
+            var count = await _store.CountMemesAsync(ct);
+            await _bot.SendMessage(msg.Chat.Id, $"😂 Мем добавлен. В коллекции теперь {count} шт.",
+                cancellationToken: ct);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"😂 мем не сохранён: {ex.Message}");
+            await _bot.SendMessage(msg.Chat.Id,
+                "⚠️ Не удалось сохранить мем. Если видео больше 20 МБ — Telegram не отдаёт его ботам.",
+                cancellationToken: ct);
+        }
+    }
+
+    // ─────────────────────────── модели сервера (админка) ───────────────────────────
+
+    private async Task ShowServerModelsAsync(long chatId, CancellationToken ct)
+    {
+        var models = await _store.ListServerModelsAsync(false, ct);
+        var rows = models
+            .Select(m => new BotMenu.ModelRow(
+                ModelCatalog.KeyFor(m.ModelId), m.Name, m.PriceStars, m.Enabled, m.Manual))
+            .ToList();
+
+        var enabled = models.Count(m => m.Enabled);
+        var text = "🧠 <b>Модели сервера</b>\n\n" +
+                   $"Всего: {models.Count}, включено: {enabled}\n\n" +
+                   "✅ — модель показывается пользователям, ⬜ — скрыта.\n" +
+                   "✏️ Цена задаётся в звёздах (0 — бесплатно).\n" +
+                   "Нажми на модель, чтобы включить/выключить.\n\n" +
+                   "Список обновляется опросом /v1/models раз в 5 минут. " +
+                   "Если модель не нашлась — добавь вручную: <code>model</code> или " +
+                   "<code>url|model</code>.";
+
+        await _bot.SendMessage(chatId, text, parseMode: ParseMode.Html,
+            replyMarkup: BotMenu.ServerModels(rows), cancellationToken: ct);
+    }
+
+    private async Task<ServerModel?> FindServerModelAsync(string key, CancellationToken ct)
+    {
+        var models = await _store.ListServerModelsAsync(false, ct);
+        return models.FirstOrDefault(m => ModelCatalog.KeyFor(m.ModelId) == key);
+    }
+
+    private async Task HandleServerModelsCallbackAsync(CallbackQuery cq, long chatId, string data,
+        CancellationToken ct)
+    {
+        if (data == "sm:sync")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "Опрашиваю сервер…", cancellationToken: ct);
+            var count = await _catalog.SyncFromServerAsync(ct);
+            await _bot.SendMessage(chatId, count > 0
+                ? $"🔄 Сервер вернул {count} записей моделей."
+                : "⚠️ Сервер не ответил или моделей нет.", cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+            return;
+        }
+
+        if (data == "sm:add")
+        {
+            _pendingAdminInput[chatId] = ("add", null);
+            await _bot.AnswerCallbackQuery(cq.Id, "Пришли модель", showAlert: true, cancellationToken: ct);
+            await _bot.SendMessage(chatId,
+                "➕ Пришли модель в формате:\n" +
+                "<code>имя-модели</code> — будет использован адрес llama из конфига\n" +
+                "или <code>http://адрес:порт|имя-модели</code> — свой сервер.\n\nОтмена: /start",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+            return;
+        }
+
+        if (data.StartsWith("sm:toggle:", StringComparison.Ordinal))
+        {
+            var key = data[10..];
+            var model = await FindServerModelAsync(key, ct);
+            if (model is null)
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, "Модель не найдена", showAlert: true,
+                    cancellationToken: ct);
+                return;
+            }
+            await _store.SetServerModelEnabledAsync(model.ModelId, !model.Enabled, ct);
+            _catalog.Invalidate();
+            await _bot.AnswerCallbackQuery(cq.Id, model.Enabled ? "Скрыта" : "Включена",
+                cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+            return;
+        }
+
+        if (data.StartsWith("sm:price:", StringComparison.Ordinal))
+        {
+            var key = data[9..];
+            var model = await FindServerModelAsync(key, ct);
+            if (model is null)
+            {
+                await _bot.AnswerCallbackQuery(cq.Id, "Модель не найдена", showAlert: true,
+                    cancellationToken: ct);
+                return;
+            }
+            _pendingAdminInput[chatId] = ("price", key);
+            await _bot.AnswerCallbackQuery(cq.Id, "Жду цену", showAlert: true, cancellationToken: ct);
+            await _bot.SendMessage(chatId,
+                $"✏️ Пришли цену модели «{Html(model.Name)}» в звёздах (0 — бесплатно).\n\nОтмена: /start",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+            return;
+        }
+
+        if (data.StartsWith("sm:del:", StringComparison.Ordinal))
+        {
+            var key = data[7..];
+            var model = await FindServerModelAsync(key, ct);
+            if (model is not null)
+                await _store.DeleteServerModelAsync(model.ModelId, ct);
+            _catalog.Invalidate();
+            await _bot.AnswerCallbackQuery(cq.Id, "Удалена", cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+            return;
+        }
+
+        await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+    }
+
+    private async Task HandleAdminInputAsync(long chatId, long userId, string kind, string? arg,
+        string text, CancellationToken ct)
+    {
+        if (!IsAdmin(userId)) return;
+
+        if (kind == "price" && arg is not null)
+        {
+            if (!int.TryParse(text.Trim(), out var price) || price < 0)
+            {
+                await _bot.SendMessage(chatId, "⚠️ Нужно неотрицательное число.", cancellationToken: ct);
+                return;
+            }
+            var model = await FindServerModelAsync(arg, ct);
+            if (model is null)
+            {
+                await _bot.SendMessage(chatId, "⚠️ Модель не найдена.", cancellationToken: ct);
+                return;
+            }
+            await _store.SetServerModelPriceAsync(model.ModelId, price, ct);
+            _catalog.Invalidate();
+            await _bot.SendMessage(chatId,
+                price > 0 ? $"✅ Цена «{Html(model.Name)}»: {price} ⭐" : $"✅ «{Html(model.Name)}» теперь бесплатна.",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+            return;
+        }
+
+        if (kind == "add")
+        {
+            var raw = text.Trim();
+            string url = _settings.Llama.BaseUrl;
+            string modelId = raw;
+            var bar = raw.IndexOf('|');
+            if (bar > 0)
+            {
+                url = raw[..bar].Trim();
+                modelId = raw[(bar + 1)..].Trim();
+            }
+            if (string.IsNullOrWhiteSpace(modelId))
+            {
+                await _bot.SendMessage(chatId, "⚠️ Пустое имя модели.", cancellationToken: ct);
+                return;
+            }
+
+            var ok = await _store.AddManualServerModelAsync(new ServerModel
+            {
+                ModelId = modelId,
+                Name = ModelCatalog.ShortName(modelId),
+                BaseUrl = url,
+                Manual = true,
+            }, ct);
+            _catalog.Invalidate();
+            await _bot.SendMessage(chatId,
+                ok ? $"✅ Модель «{Html(ModelCatalog.ShortName(modelId))}» добавлена."
+                   : "⚠️ Такая модель уже есть в списке.",
+                parseMode: ParseMode.Html, cancellationToken: ct);
+            await ShowServerModelsAsync(chatId, ct);
+        }
+    }
+
+    // ─────────────────────────── песочница кода (бета) ───────────────────────────
+
+    private async Task<bool> CanUseSandboxAsync(long userId, CancellationToken ct)
+    {
+        if (!_settings.Sandbox.Enabled) return false;
+        return IsAdmin(userId) || await HasAccessAsync(userId, ct);
+    }
+
+    private async Task ShowCodeAsync(long chatId, long userId, CancellationToken ct)
+    {
+        if (!_settings.Sandbox.Enabled)
+        {
+            await _bot.SendMessage(chatId,
+                "🧑‍💻 Песочница кода — бета-функция и выключена в конфиге (Sandbox.Enabled = false).",
+                replyMarkup: Menu(userId), cancellationToken: ct);
+            return;
+        }
+        if (chatId < 0)
+        {
+            await _bot.SendMessage(chatId,
+                "🧑‍💻 Песочница кода — только в личном чате со мной. Напиши /code.", cancellationToken: ct);
+            return;
+        }
+        if (!await CanUseSandboxAsync(userId, ct))
+        {
+            await _bot.SendMessage(chatId, "🚫 Песочница доступна только по доступу к боту.",
+                replyMarkup: Menu(userId), cancellationToken: ct);
+            return;
+        }
+
+        var projects = await _store.ListCodeProjectsAsync(chatId, ct);
+        var text = "🧑‍💻 <b>Проекты (бета)</b>\n\n" +
+                   "Пришли ZIP/TAR-архив с проектом — я распакую его в отдельную песочницу, " +
+                   "определю тип и смогу менять код по твоей просьбе.\n\n";
+        text += projects.Count == 0
+            ? "Проектов пока нет. Нажми «➕ Новый проект», чтобы создать с нуля, " +
+              "или отправь архив документом."
+            : $"Проектов: <b>{projects.Count}</b>. Выбери проект:";
+
+        await _bot.SendMessage(chatId, text, parseMode: ParseMode.Html,
+            replyMarkup: BotMenu.CodeProjects(projects), cancellationToken: ct);
+    }
+
+    private static string CodeProjectText(CodeProjectInfo project, int fileCount) =>
+        $"🧑‍💻 <b>{Html(project.Name)}</b>\n\n" +
+        $"Тип: <b>{Html(SandboxService.KindLabel(project.Kind))}</b>\n" +
+        $"Файлов: {fileCount}\n" +
+        $"Обновлён: {project.UpdatedAt.ToLocalTime():dd.MM.yyyy HH:mm}\n\n" +
+        "Что сделать с проектом?";
+
+    private async Task SendCodeProjectAsync(long chatId, CodeProjectInfo project, CancellationToken ct)
+    {
+        var fileCount = _sandbox.ListFiles(project).Count;
+        await _bot.SendMessage(chatId, CodeProjectText(project, fileCount), parseMode: ParseMode.Html,
+            replyMarkup: BotMenu.CodeProjectPanel(project), cancellationToken: ct);
+    }
+
+    private async Task HandleCodeCallbackAsync(CallbackQuery cq, long chatId, long userId, bool group,
+        string data, CancellationToken ct)
+    {
+        if (group)
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "🧑‍💻 Только в личном чате", showAlert: true,
+                cancellationToken: ct);
+            return;
+        }
+        if (!_settings.Sandbox.Enabled)
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "Бета-функция выключена в конфиге", showAlert: true,
+                cancellationToken: ct);
+            return;
+        }
+        if (!await CanUseSandboxAsync(userId, ct))
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "🚫 Нет доступа", showAlert: true, cancellationToken: ct);
+            return;
+        }
+
+        if (data == "code:list")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            await ShowCodeAsync(chatId, userId, ct);
+            return;
+        }
+
+        // проверяем, что проект принадлежит этому чату
+        async Task<CodeProjectInfo?> ProjectAsync(string textId)
+        {
+            if (!long.TryParse(textId, out var id)) return null;
+            var p = await _store.GetCodeProjectAsync(id, ct);
+            return p is not null && p.ChatId == chatId ? p : null;
+        }
+
+        if (data == "code:new")
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "Создаю проект", cancellationToken: ct);
+            var created = await _sandbox.CreateEmptyAsync(chatId, $"project_{DateTime.UtcNow:HHmmss}", ct);
+            _pendingCode[chatId] = (created.Id, "create");
+            await _bot.SendMessage(chatId,
+                "🧑‍💻 Пустой проект создан.\n\n" +
+                "Опиши, что нужно сделать: язык, назначение, структуру. " +
+                "Я сгенерирую файлы и, если получится, соберу проект.\n\n" +
+                "Пример: «Создай телеграм-бота на Python с командой /start и хранением в SQLite».\n\n" +
+                "Отмена: /start",
+                cancellationToken: ct);
+            return;
+        }
+
+        var parts = data.Split(':');
+        if (parts.Length != 3)
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+            return;
+        }
+
+        var project = await ProjectAsync(parts[2]);
+        if (project is null)
+        {
+            await _bot.AnswerCallbackQuery(cq.Id, "Проект не найден", showAlert: true, cancellationToken: ct);
+            return;
+        }
+
+        switch (parts[1])
+        {
+            case "panel":
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+                await SendCodeProjectAsync(chatId, project, ct);
+                return;
+
+            case "edit":
+                _pendingCode[chatId] = (project.Id, "edit");
+                await _bot.AnswerCallbackQuery(cq.Id, "Жду задачу", showAlert: true, cancellationToken: ct);
+                await _bot.SendMessage(chatId,
+                    $"✍️ Что изменить в проекте «{Html(project.Name)}»?\n\n" +
+                    "Опиши задачу: «добавь авторизацию», «исправь ошибку сборки», " +
+                    "«сделай REST API для задач» и т.п.\n\nОтмена: /start",
+                    parseMode: ParseMode.Html, cancellationToken: ct);
+                return;
+
+            case "build":
+                await _bot.AnswerCallbackQuery(cq.Id, "Запускаю сборку…", cancellationToken: ct);
+                await BuildCodeProjectAsync(chatId, project, ct);
+                return;
+
+            case "files":
+                await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+                var tree = _sandbox.TreeText(project);
+                await ReplyChunkedAsync(chatId, $"📂 {project.Name}\n\n{tree}", ct);
+                await SendCodeProjectAsync(chatId, project, ct);
+                return;
+
+            case "del":
+                await _bot.AnswerCallbackQuery(cq.Id, "Удаляю", cancellationToken: ct);
+                if (_sandbox.IsInsideSandbox(project.Path))
+                {
+                    try { Directory.Delete(project.Path, recursive: true); }
+                    catch (Exception ex) { Console.WriteLine($"🧑‍💻 не удалил {project.Path}: {ex.Message}"); }
+                }
+                await _store.DeleteCodeProjectAsync(project.Id, ct);
+                await ShowCodeAsync(chatId, userId, ct);
+                return;
+        }
+
+        await _bot.AnswerCallbackQuery(cq.Id, cancellationToken: ct);
+    }
+
+    private async Task BuildCodeProjectAsync(long chatId, CodeProjectInfo project, CancellationToken ct)
+    {
+        using var typing = new TypingIndicator(_bot, chatId);
+        typing.Start();
+
+        var (_, buildCmd) = SandboxService.DetectProject(project.Path);
+        if (buildCmd is null)
+        {
+            await _bot.SendMessage(chatId,
+                "🤷 Тип проекта не определён — не знаю, чем собирать. " +
+                "Добавь стандартный файл (package.json, *.csproj, Cargo.toml, Makefile…) " +
+                "или попроси меня создать структуру.",
+                replyMarkup: BotMenu.CodeProjectPanel(project), cancellationToken: ct);
+            return;
+        }
+
+        var result = await _sandbox.RunAsync(project, buildCmd, ct);
+        await _bot.SendMessage(chatId,
+            $"🔨 <b>Сборка</b> <code>{Html(buildCmd)}</code>\n\n" +
+            $"<pre>{Html(SandboxService.FormatCommandResult(result))}</pre>",
+            parseMode: ParseMode.Html, replyMarkup: BotMenu.CodeProjectPanel(project), cancellationToken: ct);
+    }
+
+    private async Task HandleCodeInputAsync(long chatId, long userId, long projectId, string kind,
+        string text, CancellationToken ct)
+    {
+        if (!await CanUseSandboxAsync(userId, ct)) return;
+
+        var project = await _store.GetCodeProjectAsync(projectId, ct);
+        if (project is null || project.ChatId != chatId)
+        {
+            await _bot.SendMessage(chatId, "⚠️ Проект не найден.", cancellationToken: ct);
+            return;
+        }
+
+        using var typing = new TypingIndicator(_bot, chatId);
+        typing.Start();
+
+        var (ok, report) = await _sandbox.EditAsync(project, text, userId, ct);
+        await ReplyChunkedAsync(chatId, report, ct);
+
+        var updated = await _store.GetCodeProjectAsync(projectId, ct) ?? project;
+        if (ok)
+            await SendCodeProjectAsync(chatId, updated, ct);
+    }
+
+    private async Task ImportArchiveAsync(long chatId, Telegram.Bot.Types.Document document, CancellationToken ct)
+    {
+        var limit = Math.Max(1, _settings.Sandbox.MaxUploadMB) * 1024L * 1024L;
+        if (document.FileSize is { } size && size > limit)
+        {
+            await _bot.SendMessage(chatId,
+                $"📦 Архив больше {_settings.Sandbox.MaxUploadMB} МБ. Telegram всё равно не отдаёт ботам файлы больше 20 МБ.",
+                cancellationToken: ct);
+            return;
+        }
+
+        var name = document.FileName ?? "project.zip";
+        var ext = ArchiveExtension(name);
+
+        using var typing = new TypingIndicator(_bot, chatId);
+        typing.Start();
+
+        string? temp = null;
+        try
+        {
+            await _bot.SendMessage(chatId, "📦 Скачиваю и распаковываю архив…", cancellationToken: ct);
+            temp = await _media.DownloadAsync(document.FileId, ext, ct);
+            var project = await _sandbox.CreateFromArchiveAsync(chatId, temp, name, ct);
+            var fileCount = _sandbox.ListFiles(project).Count;
+
+            await _bot.SendMessage(chatId,
+                $"✅ Архив распакован в песочницу.\n\n" +
+                $"Тип проекта: <b>{Html(SandboxService.KindLabel(project.Kind))}</b>\n" +
+                $"Файлов: {fileCount}\n\n" +
+                "Можно сразу попросить изменения или собрать проект.",
+                parseMode: ParseMode.Html,
+                replyMarkup: BotMenu.CodeProjectPanel(project), cancellationToken: ct);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"🧑‍💻 архив не распакован: {ex}");
+            await _bot.SendMessage(chatId,
+                $"⚠️ Не удалось распаковать архив: {Html(ex.Message)}", parseMode: ParseMode.Html,
+                cancellationToken: ct);
+        }
+        finally
+        {
+            if (temp is not null) SandboxService.TryDelete(temp);
+        }
+    }
+
+    private static string ArchiveExtension(string name)
+    {
+        var lower = name.ToLowerInvariant();
+        foreach (var multi in new[] { ".tar.gz", ".tar.bz2", ".tar.xz" })
+            if (lower.EndsWith(multi)) return multi;
+        var ext = Path.GetExtension(name);
+        return string.IsNullOrEmpty(ext) ? ".zip" : ext;
     }
 
     // ─────────────────────────── медиа ───────────────────────────
